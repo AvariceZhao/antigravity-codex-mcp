@@ -88,7 +88,7 @@ style.textContent = SIDEBAR_CSS;
 document.head.append(style);
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = new App({ name: "Codex Status", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Status", version: "3.0.0" }, {});
 
 let snapshot: TelemetrySnapshot | null = null;
 let orb: ParticleOrb | null = null;

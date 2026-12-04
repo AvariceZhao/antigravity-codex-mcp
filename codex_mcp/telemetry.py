@@ -59,6 +59,8 @@ class TelemetryStore:
         prompt: str,
         thread_id: str | None = None,
         job_id: str | None = None,
+        provider: str = "codex",
+        provider_kind: str = "official",
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -69,6 +71,8 @@ class TelemetryStore:
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
             "started_mono": time.monotonic(),
+            "provider": provider or "codex",
+            "provider_kind": provider_kind or "official",
             "model": model,
             "reasoning_effort": reasoning_effort,
             "sandbox": sandbox,
@@ -123,6 +127,8 @@ class TelemetryStore:
         changed_files: list[dict[str, str]] | None = None,
         diff_stat: str = "",
         error: str | None = None,
+        provider: str | None = None,
+        provider_kind: str | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -134,6 +140,8 @@ class TelemetryStore:
                 "date": now_dt.strftime("%Y-%m-%d"),
                 "tool": active.get("tool") or "codex_ask",
                 "status": status,
+                "provider": provider or active.get("provider") or "codex",
+                "provider_kind": provider_kind or active.get("provider_kind") or "official",
                 "model": model or active.get("model") or "unknown",
                 "reasoning_effort": reasoning_effort or active.get("reasoning_effort") or "unknown",
                 "sandbox": sandbox or active.get("sandbox") or "unknown",
@@ -264,6 +272,8 @@ class TelemetryStore:
                 m_name,
                 {
                     "model": m_name,
+                    "provider": rec.get("provider") or "codex",
+                    "provider_kind": rec.get("provider_kind") or "official",
                     "calls": 0,
                     "completed": 0,
                     "failed": 0,

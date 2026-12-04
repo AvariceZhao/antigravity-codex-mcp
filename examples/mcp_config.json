@@ -46,6 +46,9 @@
         "codex_app_quota": {
           "approval_mode": "approve"
         },
+        "codex_app_providers": {
+          "approval_mode": "approve"
+        },
         "codex_app_models": {
           "approval_mode": "approve"
         },

@@ -30,6 +30,10 @@ import {
   triggerButtonSpin,
   type HealthPayload,
   type ModelListPayload,
+  type ProviderItem,
+  type ProviderPreset,
+  type ProvidersPayload,
+  type ProviderTestPayload,
   type QuotaPayload,
   type QuotaWindow,
   type TelemetryDay,
@@ -46,13 +50,18 @@ body { padding: clamp(10px, 2vw, 20px); }
 .dash h1, .dash h2, .dash h3, .dash p { margin: 0; }
 .topbar-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 15px; }
 .brand h1 { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
-.topbar-tabs { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 15px; border-top: 1px solid var(--fg-border); }
+.topbar-tabs { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 15px; border-top: 1px solid var(--fg-border); overflow-x: auto; }
 .nav-tabs { display: flex; gap: 18px; }
 .nav-tab {
   position: relative; display: inline-flex; align-items: center; gap: 6px;
   padding: 9px 2px; border: 0; background: transparent;
   color: var(--fg-muted); font: 550 12.5px/1.2 var(--fg-sans); cursor: pointer;
-  transition: color 150ms ease;
+  white-space: nowrap; transition: color 150ms ease;
+}
+.tab-badge {
+  padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 650;
+  background: color-mix(in srgb, var(--fg-accent) 12%, transparent);
+  color: var(--fg-accent);
 }
 .nav-tab:hover { color: var(--fg-text); }
 .nav-tab[aria-selected="true"] { color: var(--fg-text); font-weight: 650; }
@@ -220,17 +229,80 @@ body { padding: clamp(10px, 2vw, 20px); }
 
 @container (max-width: 680px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .bento, .quota-grid { grid-template-columns: 1fr; }
+  .bento, .quota-grid, .provider-meta-grid, .form-row-2 { grid-template-columns: 1fr; }
 }
 @container (max-width: 520px) {
   .hide-narrow { display: none !important; }
   .topbar-inner { padding: 10px 12px; }
   .section { padding: 12px; }
 }
+
+.providers-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px 16px; }
+.banner-copy { display: grid; gap: 4px; max-width: 640px; }
+.banner-copy h2 { font-size: 14px; font-weight: 650; display: inline-flex; align-items: center; gap: 7px; }
+.banner-copy p { font-size: 12px; color: var(--fg-muted); line-height: 1.55; }
+.banner-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.provider-grid { display: grid; gap: 10px; }
+.provider-card { padding: 14px 16px; display: grid; gap: 11px; transition: opacity 180ms ease, border-color 180ms ease, transform 180ms ease; }
+.provider-card.is-disabled { opacity: 0.66; }
+.provider-card.is-official {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--fg-ok) 4%, var(--fg-surface)), var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 22%, var(--fg-border));
+}
+.provider-top { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px; }
+.provider-ident { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.provider-avatar {
+  width: 34px; height: 34px; border-radius: 10px; flex: none;
+  display: grid; place-items: center; font-weight: 700; font-size: 12.5px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-text);
+}
+.provider-avatar.av-official { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-ok) 25%, transparent); }
+.provider-avatar.av-deepseek { color: var(--fg-deepseek); background: color-mix(in srgb, var(--fg-deepseek) 12%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-deepseek) 25%, transparent); }
+.provider-avatar.av-relay { color: var(--fg-relay); background: color-mix(in srgb, var(--fg-relay) 12%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-relay) 25%, transparent); }
+.provider-title-wrap { display: grid; gap: 3px; min-width: 0; }
+.provider-name-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.provider-name { font-size: 13.5px; font-weight: 650; color: var(--fg-text); }
+.provider-sub { font-size: 11.5px; color: var(--fg-muted); display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.provider-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; user-select: none; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch-track { width: 34px; height: 19px; border-radius: 999px; background: var(--fg-border-strong); padding: 2px; display: inline-flex; align-items: center; transition: background 180ms ease; }
+.switch-thumb { width: 15px; height: 15px; border-radius: 50%; background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.22); transition: transform 180ms cubic-bezier(.22,1,.36,1); }
+.switch input:checked + .switch-track { background: var(--fg-accent); }
+.switch input:checked + .switch-track .switch-thumb { transform: translateX(15px); }
+.provider-meta-grid { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 9px 11px; border-radius: var(--fg-radius-sm); background: var(--fg-surface-2); border: 1px solid var(--fg-border); }
+.meta-cell { display: grid; gap: 2px; min-width: 0; }
+.meta-label { font-size: 10.5px; color: var(--fg-subtle); font-weight: 550; }
+.meta-val { font-size: 11.5px; color: var(--fg-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.model-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 8px; background: var(--fg-surface-soft); border: 1px solid var(--fg-border); font: 11.5px/1.35 var(--fg-mono); color: var(--fg-text); }
+.chip-tag { font-family: var(--fg-sans); font-size: 10px; font-weight: 600; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--fg-deepseek) 12%, transparent); color: var(--fg-deepseek); }
+
+.modal-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(5px); display: grid; place-items: center; padding: 16px; }
+.modal-backdrop[hidden] { display: none; }
+.modal-card { width: min(100%, 560px); max-height: 90vh; overflow-y: auto; background: var(--fg-surface); border: 1px solid var(--fg-border-strong); border-radius: 16px; box-shadow: 0 22px 60px rgba(0,0,0,0.28); padding: 16px 18px; display: grid; gap: 14px; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.modal-head h3 { font-size: 14.5px; font-weight: 700; margin: 0; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.form-grid { display: grid; gap: 11px; }
+.form-row-2 { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.field { display: grid; gap: 5px; }
+.field label { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.input, .textarea { width: 100%; border: 1px solid var(--fg-border-strong); border-radius: 9px; padding: 7px 10px; background: var(--fg-bg); color: var(--fg-text); font: 12.5px/1.4 var(--fg-sans); outline: none; }
+.input.mono, .textarea.mono { font-family: var(--fg-mono); font-size: 12px; }
+.input:focus, .textarea:focus { border-color: var(--fg-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fg-accent) 16%, transparent); }
+.input-group { display: flex; gap: 6px; align-items: center; }
+.tag-editor { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px; border: 1px solid var(--fg-border-strong); border-radius: 9px; background: var(--fg-bg); min-height: 38px; }
+.tag-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px; background: var(--fg-surface); border: 1px solid var(--fg-border); font: 11.5px/1.3 var(--fg-mono); }
+.tag-pill button { border: 0; background: transparent; color: var(--fg-subtle); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; }
+.tag-pill button:hover { color: var(--fg-err); }
+.tag-input { border: 0; background: transparent; color: var(--fg-text); outline: none; font: 12px var(--fg-mono); min-width: 140px; flex: 1; }
+.modal-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid var(--fg-border); }
 `;
 
-type Tab = "overview" | "timeline" | "system";
+type Tab = "overview" | "providers" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
+type ProviderFilter = "all" | "official" | "deepseek" | "relay";
 type ChartMetric = "calls" | "tokens";
 
 let activeTab: Tab = "overview";
@@ -238,6 +310,7 @@ let chartMetric: ChartMetric = "calls";
 const expandedCallIds = new Set<string>();
 let searchQuery = "";
 let modelFilter = "";
+let providerFilter: ProviderFilter = "all";
 let typeFilter: TypeFilter = "all";
 let autoRefresh = true;
 let snapshot: TelemetrySnapshot | null = null;
@@ -245,14 +318,21 @@ let healthData: HealthPayload | null = null;
 let quotaData: QuotaPayload | null = null;
 let modelsData: ModelListPayload | null = null;
 let threadsData: ThreadListPayload | null = null;
+let providersData: ProvidersPayload | null = null;
 let systemLoaded = false;
+
+let modalEditingId: string | null = null;
+let modalModels: string[] = [];
+let modalKeyMode: "raw" | "env" = "raw";
+let modalKind: "deepseek" | "relay" = "deepseek";
+let modalHasExistingKey = false;
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
 let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
-const app = new App({ name: "Codex Monitor", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "3.0.0" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -377,8 +457,10 @@ function renderSkeletonKpis(): string {
 
 function renderShell(): void {
   domSig.clear();
-  const tabs: [Tab, string, string][] = [
+  const enabledProviders = (providersData?.providers || []).filter((p) => p.enabled).length;
+  const tabs: [Tab, string, string, string?][] = [
     ["overview", t("tabOverview"), ICONS.overview],
+    ["providers", t("tabProviders"), ICONS.layers, String(1 + enabledProviders)],
     ["timeline", t("tabTimeline"), ICONS.history],
     ["system", t("tabSystem"), ICONS.sliders],
   ];
@@ -414,8 +496,8 @@ function renderShell(): void {
             <div class="nav-tabs" role="tablist" aria-label="${escapeHtml(t("monitorTitle"))}">
               ${tabs
                 .map(
-                  ([id, label, icon]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
-                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span></button>`,
+                  ([id, label, icon, badge]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
+                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${badge ? `<span class="tab-badge" id="tab-${id}-count">${escapeHtml(badge)}</span>` : ""}</button>`,
                 )
                 .join("")}
             </div>
@@ -458,6 +540,20 @@ function renderShell(): void {
           </div>
         </div>
 
+        <div class="dashboard-tab" id="tab-providers" ${activeTab !== "providers" ? "hidden" : ""}>
+          <section class="fg-shell providers-banner">
+            <div class="banner-copy">
+              <h2>${ICONS.layers}<span>${escapeHtml(t("providersBannerTitle"))}</span></h2>
+              <p>${escapeHtml(t("providersBannerDesc"))}</p>
+            </div>
+            <div class="banner-actions">
+              <button type="button" class="btn btn-primary" id="btn-add-deepseek">${escapeHtml(t("addDeepseek"))}</button>
+              <button type="button" class="btn" id="btn-add-custom">${escapeHtml(t("addCustomRelay"))}</button>
+            </div>
+          </section>
+          <div id="provider-list" class="provider-grid"></div>
+        </div>
+
         <section class="dashboard-tab fg-shell section" id="tab-timeline" ${activeTab !== "timeline" ? "hidden" : ""}>
           <div class="section-head">
             <span class="section-title">${ICONS.history}<h2>${escapeHtml(t("timelineTitle"))}</h2></span>
@@ -468,6 +564,12 @@ function renderShell(): void {
           </div>
           <div class="filters">
             <input type="search" id="history-search" value="${escapeHtml(searchQuery)}" placeholder="${escapeHtml(t("searchPlaceholder"))}">
+            <select id="history-provider">
+              <option value="all" ${providerFilter === "all" ? "selected" : ""}>${escapeHtml(t("providerFilterAll"))}</option>
+              <option value="official" ${providerFilter === "official" ? "selected" : ""}>${escapeHtml(t("providerFilterOfficial"))}</option>
+              <option value="deepseek" ${providerFilter === "deepseek" ? "selected" : ""}>${escapeHtml(t("providerFilterDeepseek"))}</option>
+              <option value="relay" ${providerFilter === "relay" ? "selected" : ""}>${escapeHtml(t("providerFilterRelay"))}</option>
+            </select>
             <select id="history-model"><option value="">${escapeHtml(t("allModels"))}</option></select>
             <div class="controls">
               ${filters
@@ -620,7 +722,7 @@ function renderHealthCard(compact: boolean): string {
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
-      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "2.2.0"}`, true],
+      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "3.0.0"}`, true],
     );
     if (h.ui_bundles) {
       const bSummary = Object.entries(h.ui_bundles)
@@ -821,6 +923,142 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 }
 
+function resolveSourceKind(provider?: string, providerKind?: string): "official" | "deepseek" | "relay" {
+  if (providerKind === "deepseek" || provider === "deepseek") return "deepseek";
+  if (providerKind === "relay" || (provider && provider !== "codex")) return "relay";
+  return "official";
+}
+
+function renderProviderBadge(provider?: string, providerKind?: string): string {
+  const kind = resolveSourceKind(provider, providerKind);
+  if (kind === "deepseek") return `<span class="pill pill-deepseek">${escapeHtml(t("providerBadgeDeepseek"))}</span>`;
+  if (kind === "relay") return `<span class="pill pill-relay">${escapeHtml(provider && provider !== "relay" ? provider : t("providerBadgeRelay"))}</span>`;
+  return `<span class="pill pill-official">${escapeHtml(t("providerBadgeOfficial"))}</span>`;
+}
+
+function providerBarColor(provider?: string, providerKind?: string): string {
+  const kind = resolveSourceKind(provider, providerKind);
+  if (kind === "deepseek") return "var(--fg-deepseek)";
+  if (kind === "relay") return "var(--fg-relay)";
+  return "var(--fg-bar-1)";
+}
+
+function renderProviders(): void {
+  const items = providersData?.providers || [];
+  const enabledCount = items.filter((p) => p.enabled).length;
+  const badgeEl = document.getElementById("tab-providers-count");
+  if (badgeEl) badgeEl.textContent = String(1 + enabledCount);
+
+  const officialModels = (modelsData?.models || [])
+    .filter((m) => (m.provider || "codex") === "codex")
+    .slice(0, 6)
+    .map((m) => m.id);
+  const shownOfficial = officialModels.length
+    ? officialModels
+    : [snapshot?.defaults?.default_model || "gpt-6.2-sol"];
+
+  const officialCard = `
+    <article class="fg-shell provider-card is-official">
+      <div class="provider-top">
+        <div class="provider-ident">
+          <div class="provider-avatar av-official">CX</div>
+          <div class="provider-title-wrap">
+            <div class="provider-name-row">
+              <span class="provider-name">${escapeHtml(t("officialCardTitle"))}</span>
+              <span class="pill pill-official">${escapeHtml(t("officialBadge"))}</span>
+              <span class="pill pill-ok"><span class="dot"></span>${escapeHtml(t("officialCardIsolated"))}</span>
+            </div>
+            <div class="provider-sub"><span>${escapeHtml(t("officialCardSub"))}</span></div>
+          </div>
+        </div>
+        <div class="provider-actions">
+          <span class="pill">${escapeHtml(t("officialCardLock"))}</span>
+        </div>
+      </div>
+      <div class="model-chips">
+        ${shownOfficial.map((m) => `<span class="model-chip">${escapeHtml(m)}</span>`).join("")}
+      </div>
+    </article>`;
+
+  const customCards = items
+    .map((p) => {
+      const isDs = p.kind === "deepseek";
+      const avatarText = isDs ? "DS" : p.id.slice(0, 2).toUpperCase();
+      const avClass = isDs ? "av-deepseek" : "av-relay";
+      const badgeClass = isDs ? "pill-deepseek" : "pill-relay";
+      const badgeText = isDs ? t("presetDeepseek") : t("presetRelay");
+      const statusPill = p.enabled
+        ? `<span class="pill pill-ok"><span class="dot"></span>${escapeHtml(t("providerEnabled"))}</span>`
+        : `<span class="pill"><span class="dot"></span>${escapeHtml(t("providerDisabled"))}</span>`;
+      const latencyPill =
+        p.last_latency_ms !== null && p.last_latency_ms !== undefined
+          ? `<span class="pill pill-mono">${escapeHtml(p.last_check || "OK")} · ${p.last_latency_ms}ms</span>`
+          : "";
+
+      return `
+      <article class="fg-shell fg-lift provider-card ${p.enabled ? "" : "is-disabled"}" data-provider-id="${escapeHtml(p.id)}">
+        <div class="provider-top">
+          <div class="provider-ident">
+            <div class="provider-avatar ${avClass}">${escapeHtml(avatarText)}</div>
+            <div class="provider-title-wrap">
+              <div class="provider-name-row">
+                <span class="provider-name">${escapeHtml(p.name)}</span>
+                <span class="pill ${badgeClass}">${escapeHtml(badgeText)}</span>
+                ${statusPill}
+                ${latencyPill}
+              </div>
+              <div class="provider-sub">
+                <span>${escapeHtml(t("providerRoutePrefix"))}<code class="mono">${escapeHtml(p.id)}/&lt;model&gt;</code></span>
+              </div>
+            </div>
+          </div>
+          <div class="provider-actions">
+            <button type="button" class="btn btn-sm" data-provider-test="${escapeHtml(p.id)}">${ICONS.refresh}<span>${escapeHtml(t("providerTest"))}</span></button>
+            <button type="button" class="btn btn-sm" data-provider-edit="${escapeHtml(p.id)}">${escapeHtml(t("providerEdit"))}</button>
+            <button type="button" class="btn btn-sm btn-danger" data-provider-delete="${escapeHtml(p.id)}">${escapeHtml(t("providerDelete"))}</button>
+            <label class="switch" title="${escapeHtml(p.enabled ? t("providerEnabled") : t("providerDisabled"))}">
+              <input type="checkbox" ${p.enabled ? "checked" : ""} data-provider-toggle="${escapeHtml(p.id)}">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+        <div class="provider-meta-grid">
+          <div class="meta-cell">
+            <span class="meta-label">${escapeHtml(t("providerBaseUrl"))}</span>
+            <span class="meta-val mono" title="${escapeHtml(p.base_url)}">${escapeHtml(p.base_url)}</span>
+          </div>
+          <div class="meta-cell">
+            <span class="meta-label">${escapeHtml(t("providerApiKey"))}</span>
+            <span class="meta-val mono">${escapeHtml(p.api_key_masked || "—")}</span>
+          </div>
+          <div class="meta-cell">
+            <span class="meta-label">${escapeHtml(t("providerExposed"))}</span>
+            <span class="meta-val">${escapeHtml(p.enabled ? t("providerExposedCount", { n: p.models.length }) : t("providerExposedPaused"))}</span>
+          </div>
+        </div>
+        <div class="model-chips">
+          ${p.models
+            .map((m) => {
+              const low = m.toLowerCase();
+              const tag =
+                low.includes("reasoner") || low.endsWith("-r1") || low.includes("thinking")
+                  ? `<span class="chip-tag">${escapeHtml(t("providerReasoningTag"))}</span>`
+                  : "";
+              return `<span class="model-chip">${escapeHtml(p.id)}/${escapeHtml(m)}${tag}</span>`;
+            })
+            .join("")}
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  setHtmlIfChanged(
+    "provider-list",
+    JSON.stringify([items, shownOfficial, t("tabProviders")]),
+    officialCard + (customCards || `<div class="fg-shell section notice">${escapeHtml(t("providerEmpty"))}</div>`),
+  );
+}
+
 function renderOverview(): void {
   if (!snapshot) return;
   if (!quotaData && snapshot.quota) {
@@ -918,10 +1156,10 @@ function renderOverview(): void {
                 (m) => `
         <div class="model-row">
           <div class="call-head">
-            ${renderModelBadge(m.model)}
+            <div class="controls">${renderModelBadge(m.model)}${renderProviderBadge(m.provider, m.provider_kind)}</div>
             <span class="mono tabular muted" style="font-size:11.5px;">${m.calls} · ${formatTokens(m.total_tokens)}</span>
           </div>
-          <div class="bar-track"><div class="bar-fill" style="width:${(100 * m.calls) / maxCalls}%"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${(100 * m.calls) / maxCalls}%;background:${providerBarColor(m.provider, m.provider_kind)};"></div></div>
           <div class="controls">${Object.entries(m.efforts)
             .map(([eff, cnt]) => renderEffortPips(eff, cnt))
             .join("")}</div>
@@ -940,6 +1178,7 @@ function getFilteredHistory(): TelemetryRecord[] {
   if (!snapshot) return [];
   const q = searchQuery.trim().toLowerCase();
   return snapshot.history.filter((rec) => {
+    if (providerFilter !== "all" && resolveSourceKind(rec.provider, rec.provider_kind) !== providerFilter) return false;
     if (modelFilter && rec.model !== modelFilter) return false;
     if (typeFilter === "task" && !rec.tool.includes("task")) return false;
     if (typeFilter === "ask" && rec.tool !== "codex_ask") return false;
@@ -982,6 +1221,7 @@ function renderTimeline(): void {
 
   const listSig = JSON.stringify([
     searchQuery,
+    providerFilter,
     modelFilter,
     typeFilter,
     filtered.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id)]),
@@ -999,6 +1239,7 @@ function renderTimeline(): void {
             <div class="call-head">
               <div class="controls">
                 <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(rec.tool)}</span>
+                ${renderProviderBadge(rec.provider, rec.provider_kind)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
               </div>
@@ -1044,6 +1285,7 @@ function renderSystem(): void {
             <div class="call-head">
               <h3 class="mono">${escapeHtml(m.id)}</h3>
               <div class="controls">
+                ${renderProviderBadge(m.provider, m.provider_kind)}
                 ${m.is_configured_default ? `<span class="pill pill-ok">${escapeHtml(t("configuredDefault"))}</span>` : ""}
                 ${m.is_cli_default ? `<span class="pill">${escapeHtml(t("cliDefault"))}</span>` : ""}
               </div>
@@ -1067,6 +1309,7 @@ function renderSystem(): void {
           <div class="call-head">
             <div class="controls">
               <span class="mono" style="font-size:12px;">${escapeHtml(th.thread_id)}</span>
+              ${renderProviderBadge(th.provider, th.provider_kind)}
               ${renderModelBadge(th.model)}
               ${renderEffortPips(th.reasoning_effort)}
             </div>
@@ -1086,6 +1329,7 @@ function renderSystem(): void {
 
 function renderAllData(): void {
   renderOverview();
+  renderProviders();
   renderTimeline();
   renderSystem();
 }
@@ -1137,6 +1381,19 @@ async function fetchQuota(force = false): Promise<void> {
   }
 }
 
+async function fetchProviders(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_providers", arguments: { action: "list" } });
+    const data = extractStructuredPayload<ProvidersPayload>(res);
+    if (data) {
+      providersData = data;
+      renderProviders();
+    }
+  } catch {
+    // Providers endpoint is best-effort.
+  }
+}
+
 async function fetchSystem(): Promise<void> {
   systemLoaded = true;
   await Promise.all([
@@ -1151,6 +1408,301 @@ async function fetchSystem(): Promise<void> {
       .catch(() => {}),
   ]);
   renderSystem();
+  renderProviders();
+}
+
+function getModalHost(): HTMLDivElement {
+  let host = document.getElementById("provider-modal-host") as HTMLDivElement | null;
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "provider-modal-host";
+    document.body.append(host);
+  }
+  return host;
+}
+
+function closeProviderModal(): void {
+  const host = document.getElementById("provider-modal-host");
+  if (host) host.innerHTML = "";
+}
+
+function renderModalTags(): void {
+  const editor = document.getElementById("pm-tag-editor");
+  const input = document.getElementById("pm-tag-input");
+  if (!editor || !input) return;
+  editor.querySelectorAll(".tag-pill").forEach((el) => el.remove());
+  modalModels.forEach((m, idx) => {
+    const pill = document.createElement("span");
+    pill.className = "tag-pill";
+    pill.innerHTML = `<span>${escapeHtml(m)}</span><button type="button" aria-label="Remove">×</button>`;
+    pill.querySelector("button")?.addEventListener("click", () => {
+      modalModels.splice(idx, 1);
+      renderModalTags();
+    });
+    editor.insertBefore(pill, input);
+  });
+}
+
+function setModalKeyMode(mode: "raw" | "env", presetVal?: string): void {
+  modalKeyMode = mode;
+  document.getElementById("pm-mode-raw")?.setAttribute("aria-pressed", String(mode === "raw"));
+  document.getElementById("pm-mode-env")?.setAttribute("aria-pressed", String(mode === "env"));
+  const keyInput = document.getElementById("pm-key") as HTMLInputElement | null;
+  const toggleBtn = document.getElementById("pm-toggle-key") as HTMLButtonElement | null;
+  if (!keyInput || !toggleBtn) return;
+  if (mode === "env") {
+    keyInput.type = "text";
+    keyInput.placeholder = "env:DEEPSEEK_API_KEY";
+    keyInput.value = presetVal ?? (keyInput.value.startsWith("env:") ? keyInput.value : "env:DEEPSEEK_API_KEY");
+    toggleBtn.style.display = "none";
+  } else {
+    keyInput.type = "password";
+    keyInput.placeholder = modalHasExistingKey ? t("keyLeaveBlankHint") : "sk-...";
+    if (presetVal !== undefined) keyInput.value = presetVal;
+    else if (keyInput.value.startsWith("env:")) keyInput.value = "";
+    toggleBtn.style.display = "";
+    toggleBtn.textContent = t("showKey");
+  }
+}
+
+function applyModalPreset(presetKey: string): void {
+  const presets = providersData?.presets || {};
+  const fallback: Record<string, ProviderPreset> = {
+    deepseek: { id: "deepseek", name: "DeepSeek 官方", kind: "deepseek", base_url: "https://api.deepseek.com", models: ["deepseek-reasoner", "deepseek-chat"] },
+    openrouter: { id: "openrouter", name: "OpenRouter", kind: "relay", base_url: "https://openrouter.ai/api/v1", models: ["deepseek/deepseek-r1", "anthropic/claude-sonnet-4"] },
+    custom: { id: "relay", name: "自定义中转站", kind: "relay", base_url: "https://your-relay-domain.com/v1", models: ["gpt-5.4", "claude-sonnet-4"] },
+  };
+  const p = presets[presetKey] || fallback[presetKey];
+  if (!p) return;
+  modalKind = p.kind;
+  const idEl = document.getElementById("pm-id") as HTMLInputElement | null;
+  const nameEl = document.getElementById("pm-name") as HTMLInputElement | null;
+  const urlEl = document.getElementById("pm-url") as HTMLInputElement | null;
+  const hdrEl = document.getElementById("pm-headers") as HTMLTextAreaElement | null;
+  if (idEl && !modalEditingId) idEl.value = p.id;
+  if (nameEl) nameEl.value = p.name;
+  if (urlEl) urlEl.value = p.base_url;
+  if (hdrEl && presetKey === "openrouter" && !hdrEl.value) {
+    hdrEl.value = '{"HTTP-Referer": "https://github.com/poliucode/antigravity-codex-mcp"}';
+  }
+  modalModels = [...p.models];
+  renderModalTags();
+  setModalKeyMode(presetKey === "openrouter" ? "env" : "raw", presetKey === "openrouter" ? "env:OPENROUTER_API_KEY" : "");
+}
+
+function openProviderModal(editProviderId?: string, presetKey?: string): void {
+  const existing = editProviderId ? (providersData?.providers || []).find((p) => p.id === editProviderId) : undefined;
+  modalEditingId = existing ? existing.id : null;
+  modalHasExistingKey = Boolean(existing?.has_api_key);
+  modalKind = existing?.kind === "deepseek" ? "deepseek" : presetKey === "deepseek" ? "deepseek" : "relay";
+
+  const title = existing
+    ? t("modalTitleEdit", { name: existing.name })
+    : presetKey === "deepseek"
+      ? t("modalTitleAddDeepseek")
+      : t("modalTitleAdd");
+
+  const host = getModalHost();
+  host.innerHTML = `
+    <div id="pm-backdrop" class="modal-backdrop">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+        <div class="modal-head">
+          <h3 id="pm-title">${escapeHtml(title)}</h3>
+          <button id="pm-close" class="btn btn-sm btn-subtle" type="button">${escapeHtml(t("modalClose"))}</button>
+        </div>
+        ${
+          !existing
+            ? `<div class="preset-row">
+                <span class="subtle" style="font-size:11.5px;">${escapeHtml(t("modalPresetQuick"))}</span>
+                <button class="btn btn-sm" type="button" data-pm-preset="deepseek">${escapeHtml(t("presetDeepseekBtn"))}</button>
+                <button class="btn btn-sm" type="button" data-pm-preset="openrouter">${escapeHtml(t("presetOpenRouterBtn"))}</button>
+                <button class="btn btn-sm" type="button" data-pm-preset="custom">${escapeHtml(t("presetCustomBtn"))}</button>
+              </div>`
+            : ""
+        }
+        <form id="pm-form" class="form-grid">
+          <div class="form-row-2">
+            <div class="field">
+              <label for="pm-id">${escapeHtml(t("fieldProviderId"))}</label>
+              <input id="pm-id" class="input mono" placeholder="deepseek" required pattern="[a-z0-9][a-z0-9_-]*" ${existing ? "readonly" : ""}>
+            </div>
+            <div class="field">
+              <label for="pm-name">${escapeHtml(t("fieldDisplayName"))}</label>
+              <input id="pm-name" class="input" placeholder="DeepSeek 官方" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="pm-url">${escapeHtml(t("fieldBaseUrl"))}</label>
+            <input id="pm-url" class="input mono" placeholder="https://api.deepseek.com" required>
+          </div>
+          <div class="field">
+            <label>
+              <span>${escapeHtml(t("fieldKeyMode"))}</span>
+              <span class="subtle" style="font-weight:400;">${escapeHtml(existing ? t("keyLeaveBlankHint") : t("fieldKeyHint"))}</span>
+            </label>
+            <div class="segmented" style="justify-self:start;">
+              <button id="pm-mode-raw" class="seg-btn" type="button" aria-pressed="true">${escapeHtml(t("modeRawKey"))}</button>
+              <button id="pm-mode-env" class="seg-btn" type="button" aria-pressed="false">${escapeHtml(t("modeEnvVar"))}</button>
+            </div>
+            <div class="input-group" style="margin-top:4px;">
+              <input id="pm-key" class="input mono" type="password" placeholder="sk-..." ${existing ? "" : "required"}>
+              <button id="pm-toggle-key" class="btn btn-sm" type="button">${escapeHtml(t("showKey"))}</button>
+            </div>
+          </div>
+          <div class="field">
+            <label><span>${escapeHtml(t("fieldModels"))}</span></label>
+            <div id="pm-tag-editor" class="tag-editor">
+              <input id="pm-tag-input" class="tag-input" placeholder="${escapeHtml(t("modelsPlaceholder"))}">
+            </div>
+            <div class="preset-row" style="margin-top:2px;">
+              <span class="subtle" style="font-size:11px;">${escapeHtml(t("quickAddModels"))}</span>
+              <button class="btn btn-sm" type="button" data-pm-add-model="deepseek-reasoner">+ deepseek-reasoner</button>
+              <button class="btn btn-sm" type="button" data-pm-add-model="deepseek-chat">+ deepseek-chat</button>
+            </div>
+          </div>
+          <details style="font-size:12px;">
+            <summary class="muted" style="cursor:pointer;user-select:none;">${escapeHtml(t("fieldHeaders"))}</summary>
+            <textarea id="pm-headers" class="textarea mono" rows="2" style="margin-top:6px;" placeholder='{"HTTP-Referer": "https://example.com"}'></textarea>
+          </details>
+          <div class="modal-foot">
+            <button id="pm-test" class="btn" type="button">${ICONS.refresh}<span>${escapeHtml(t("providerTest"))}</span></button>
+            <div style="display:flex;gap:8px;">
+              <button id="pm-cancel" class="btn btn-subtle" type="button">${escapeHtml(t("modalCancel"))}</button>
+              <button class="btn btn-primary" type="submit">${escapeHtml(t("modalSave"))}</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>`;
+
+  if (existing) {
+    (document.getElementById("pm-id") as HTMLInputElement).value = existing.id;
+    (document.getElementById("pm-name") as HTMLInputElement).value = existing.name;
+    (document.getElementById("pm-url") as HTMLInputElement).value = existing.base_url;
+    (document.getElementById("pm-headers") as HTMLTextAreaElement).value =
+      existing.headers && Object.keys(existing.headers).length ? JSON.stringify(existing.headers) : "";
+    modalModels = [...existing.models];
+    renderModalTags();
+    setModalKeyMode(existing.key_mode || "raw", existing.key_mode === "env" ? existing.api_key_masked : "");
+  } else {
+    applyModalPreset(presetKey || "deepseek");
+  }
+
+  document.getElementById("pm-close")?.addEventListener("click", closeProviderModal);
+  document.getElementById("pm-cancel")?.addEventListener("click", closeProviderModal);
+  document.getElementById("pm-backdrop")?.addEventListener("click", (ev) => {
+    if ((ev.target as HTMLElement).id === "pm-backdrop") closeProviderModal();
+  });
+  host.querySelectorAll<HTMLButtonElement>("[data-pm-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => applyModalPreset(btn.dataset.pmPreset!));
+  });
+  document.getElementById("pm-mode-raw")?.addEventListener("click", () => setModalKeyMode("raw"));
+  document.getElementById("pm-mode-env")?.addEventListener("click", () => setModalKeyMode("env"));
+  document.getElementById("pm-toggle-key")?.addEventListener("click", () => {
+    const keyEl = document.getElementById("pm-key") as HTMLInputElement | null;
+    const toggleBtn = document.getElementById("pm-toggle-key");
+    if (!keyEl || !toggleBtn) return;
+    const show = keyEl.type === "password";
+    keyEl.type = show ? "text" : "password";
+    toggleBtn.textContent = show ? t("hideKey") : t("showKey");
+  });
+  document.getElementById("pm-tag-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      const inp = ev.target as HTMLInputElement;
+      const val = inp.value.trim();
+      if (val && !modalModels.includes(val)) {
+        modalModels.push(val);
+        renderModalTags();
+      }
+      inp.value = "";
+    }
+  });
+  host.querySelectorAll<HTMLButtonElement>("[data-pm-add-model]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.pmAddModel!;
+      if (!modalModels.includes(m)) {
+        modalModels.push(m);
+        renderModalTags();
+      }
+    });
+  });
+
+  const readDraft = () => {
+    const pendingTag = (document.getElementById("pm-tag-input") as HTMLInputElement)?.value.trim();
+    if (pendingTag && !modalModels.includes(pendingTag)) {
+      modalModels.push(pendingTag);
+      renderModalTags();
+      (document.getElementById("pm-tag-input") as HTMLInputElement).value = "";
+    }
+    const headersRaw = (document.getElementById("pm-headers") as HTMLTextAreaElement)?.value.trim();
+    return {
+      id: (document.getElementById("pm-id") as HTMLInputElement).value.trim(),
+      name: (document.getElementById("pm-name") as HTMLInputElement).value.trim(),
+      kind: modalKind,
+      base_url: (document.getElementById("pm-url") as HTMLInputElement).value.trim(),
+      api_key: (document.getElementById("pm-key") as HTMLInputElement).value.trim(),
+      models: [...modalModels],
+      headers: headersRaw || {},
+    };
+  };
+
+  document.getElementById("pm-test")?.addEventListener("click", async () => {
+    const btn = document.getElementById("pm-test") as HTMLButtonElement | null;
+    if (!btn) return;
+    btn.disabled = true;
+    btn.classList.add("is-spinning");
+    btn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("providerTesting"))}</span>`;
+    try {
+      const draft = readDraft();
+      const res = await app.callServerTool({
+        name: "codex_app_providers",
+        arguments: { action: "test", provider: draft },
+      });
+      const payload = extractStructuredPayload<ProviderTestPayload>(res);
+      if (payload?.ok) {
+        showToast(t("providerTestOk", { name: draft.name || draft.id, ms: payload.latency_ms || 0 }));
+      } else {
+        showToast(t("providerTestFail", { msg: payload?.message || "Error" }));
+      }
+    } catch (err) {
+      showToast(t("providerTestFail", { msg: String(err) }));
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("is-spinning");
+      btn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("providerTest"))}</span>`;
+    }
+  });
+
+  document.getElementById("pm-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const draft = readDraft();
+    if (!draft.models.length) {
+      showToast(t("providerNeedModel"));
+      return;
+    }
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_providers",
+        arguments: { action: "save", provider: draft },
+      });
+      if ((res as { isError?: boolean })?.isError) {
+        const msg = ((res as { content?: { text?: string }[] }).content || []).map((c) => c.text).join(" ");
+        showToast(msg || "Save failed");
+        return;
+      }
+      const data = extractStructuredPayload<ProvidersPayload>(res);
+      if (data) {
+        providersData = data;
+        renderProviders();
+      }
+      closeProviderModal();
+      showToast(t("providerSavedToast", { name: draft.name || draft.id }));
+      if (systemLoaded) void fetchSystem();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
 }
 
 function bindInputEvents(): void {
@@ -1158,9 +1710,36 @@ function bindInputEvents(): void {
     searchQuery = (e.target as HTMLInputElement).value;
     renderTimeline();
   });
+  document.getElementById("history-provider")?.addEventListener("change", (e) => {
+    providerFilter = (e.target as HTMLSelectElement).value as ProviderFilter;
+    renderTimeline();
+  });
   document.getElementById("history-model")?.addEventListener("change", (e) => {
     modelFilter = (e.target as HTMLSelectElement).value;
     renderTimeline();
+  });
+  document.getElementById("provider-list")?.addEventListener("change", async (e) => {
+    const toggle = (e.target as HTMLElement).closest<HTMLInputElement>("input[data-provider-toggle]");
+    if (!toggle) return;
+    const pid = toggle.dataset.providerToggle!;
+    const enabled = toggle.checked;
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_providers",
+        arguments: { action: "toggle", provider_id: pid, enabled },
+      });
+      const data = extractStructuredPayload<ProvidersPayload>(res);
+      if (data) {
+        providersData = data;
+        renderProviders();
+        const item = data.providers.find((p) => p.id === pid);
+        showToast(enabled ? t("providerToggledOn", { name: item?.name || pid }) : t("providerToggledOff", { name: item?.name || pid }));
+        if (systemLoaded) void fetchSystem();
+      }
+    } catch (err) {
+      toggle.checked = !enabled;
+      showToast(String(err));
+    }
   });
 }
 
@@ -1286,16 +1865,76 @@ root.addEventListener("click", async (event) => {
     const targets =
       activeTab === "overview"
         ? ["orb-hero", "overview-quota", "overview-kpis", "overview-chart"]
-        : activeTab === "timeline"
-          ? ["tab-timeline"]
-          : ["tab-system"];
+        : activeTab === "providers"
+          ? ["tab-providers"]
+          : activeTab === "timeline"
+            ? ["tab-timeline"]
+            : ["tab-system"];
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
         fetchTelemetry(),
         fetchQuota(true),
+        fetchProviders(),
         activeTab === "system" ? fetchSystem() : Promise.resolve(),
       ]);
     });
+    return;
+  }
+  if (button.id === "btn-add-deepseek") {
+    openProviderModal(undefined, "deepseek");
+    return;
+  }
+  if (button.id === "btn-add-custom") {
+    openProviderModal(undefined, "custom");
+    return;
+  }
+  if (button.dataset.providerEdit) {
+    openProviderModal(button.dataset.providerEdit);
+    return;
+  }
+  if (button.dataset.providerDelete) {
+    const pid = button.dataset.providerDelete;
+    const item = providersData?.providers.find((p) => p.id === pid);
+    const label = item?.name || pid;
+    if (!window.confirm(t("providerDeleteConfirm", { name: label }))) return;
+    const res = await app.callServerTool({
+      name: "codex_app_providers",
+      arguments: { action: "delete", provider_id: pid },
+    });
+    const data = extractStructuredPayload<ProvidersPayload>(res);
+    if (data) {
+      providersData = data;
+      renderProviders();
+      showToast(t("providerDeletedToast", { name: label }));
+      if (systemLoaded) void fetchSystem();
+    }
+    return;
+  }
+  if (button.dataset.providerTest) {
+    const pid = button.dataset.providerTest;
+    const item = providersData?.providers.find((p) => p.id === pid);
+    button.disabled = true;
+    button.classList.add("is-spinning");
+    button.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("providerTesting"))}</span>`;
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_providers",
+        arguments: { action: "test", provider_id: pid },
+      });
+      const payload = extractStructuredPayload<ProviderTestPayload>(res);
+      await fetchProviders();
+      if (payload?.ok) {
+        showToast(t("providerTestOk", { name: item?.name || pid, ms: payload.latency_ms || 0 }));
+      } else {
+        showToast(t("providerTestFail", { msg: payload?.message || "Error" }));
+      }
+    } catch (err) {
+      showToast(t("providerTestFail", { msg: String(err) }));
+    } finally {
+      button.disabled = false;
+      button.classList.remove("is-spinning");
+      button.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("providerTest"))}</span>`;
+    }
     return;
   }
   if (button.id === "refresh-quota") {
@@ -1413,5 +2052,6 @@ await app.connect();
 applyThemeFromContext(app.getHostContext());
 orbInstance?.redraw();
 void fetchTelemetry();
+void fetchProviders();
 void fetchHealth();
 void fetchQuota(false);

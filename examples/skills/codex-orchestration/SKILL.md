@@ -13,6 +13,7 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) to auton
 
 - **常规编码 / 单测 / 中等重构**：优先使用本机默认主力编码模型（如 `gpt-6.2-sol`）+ `medium`（简单清晰改动可用 `low`）。
 - **复杂架构 / 疑难 Bug / 跨模块重重构 / 深度评审**：显式指定更强模型或提升推理等级（如 `gpt-6.2-astra` 或 `gpt-6.2-sol` + `high` / `xhigh`）。
+- **第三方 / 中转模型源路由（如 DeepSeek）**：若 `codex_list_models` 返回了已启用的 `<provider_id>/<model_id>` 模型（例如 `deepseek/deepseek-reasoner`、`deepseek/deepseek-chat`），可在 **`codex_ask`** 中自主路由用于中文深度思考、方案对比、第二意见评审或高性价比分析（同样支持通过返回的 `ext-*` `thread_id` 多轮续聊）；涉及本地文件写入的 `codex_run_task` / `codex_start_task` 仍使用官方 Codex 模型。
 - **严禁盲猜不存在的模型 ID**：必须使用 `codex_list_models` 返回列表中的 `id`（或省略以使用 `configured_default_model`）。
 
 ## 2. Planner 规划契约
@@ -47,6 +48,7 @@ Codex 可以直接读取 `cwd` 下的代码文件，因此 `prompt` 应简洁结
 每次调用 Codex 完成后，工具输出首行会明确给出：
 `[Codex Model: <model> | Reasoning: <reasoning_effort> | Sandbox: <sandbox> | Thread: <thread_id>]`
 
-Executor 和最终回复给用户时，**必须明确标出本次实际使用的 Codex 模型与推理等级**，例如：
+Executor 和最终回复给用户时，**必须明确标出本次实际使用的来源、模型与推理等级**，例如：
 - `已委派本机 Codex（模型：gpt-6.2-sol，推理等级：medium，thread：<id>）完成修改：...`
-- 若同一对话中多次调用了不同 Codex 模型，需分别列出各步骤对应的模型。
+- `已委派 DeepSeek（模型：deepseek/deepseek-reasoner，推理等级：reasoning，thread：<id>）完成架构二审：...`
+- 若同一对话中多次调用了不同来源或模型，需分别列出各步骤对应的来源与模型。

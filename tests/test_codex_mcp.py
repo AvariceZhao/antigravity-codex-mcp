@@ -1287,6 +1287,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_clear_telemetry",
                 "codex_app_health",
                 "codex_app_quota",
+                "codex_app_providers",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -1308,6 +1309,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["codex_app_providers"]["_meta"]["ui"]["visibility"], ["app"])
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -1329,12 +1331,19 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "primary": {"remaining_percent": 95, "used_percent": 5, "window_minutes": 300},
             "secondary": {"remaining_percent": 66, "used_percent": 34, "window_minutes": 10080},
         }
+        client.manage_providers.return_value = {
+            "action": "list",
+            "config_path": "providers.json",
+            "presets": {},
+            "providers": [{"id": "deepseek", "api_key_masked": "sk-1****5678"}],
+        }
         for name, arguments, data, header in (
             ("codex_app_models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
             ("codex_app_threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
              "[Codex Threads Action: close]"),
             ("codex_app_health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
             ("codex_app_quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
+            ("codex_app_providers", {"action": "list"}, client.manage_providers.return_value, "[Codex Providers Action: list | Count: 1]"),
         ):
             with self.subTest(name=name):
                 result = run_server.handle_message(client, {
@@ -1346,6 +1355,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
+        client.manage_providers.assert_called_once_with(action="list", provider_id=None, enabled=None, provider=None)
 
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
@@ -1386,6 +1396,159 @@ class TestMcpFramingAndApps(unittest.TestCase):
         )
         self.assertEqual(card_read["contents"][0]["mimeType"], run_server.MIME_MCP_APP)
         self.assertIn("<!doctype html>", card_read["contents"][0]["text"].lower())
+
+
+class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
+    def test_provider_store_crud_key_masking_and_env_resolution(self) -> None:
+        from codex_mcp.providers import ProviderStore, mask_api_key, resolve_api_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "providers.json"
+            store = ProviderStore(store_path)
+            saved = store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com/",
+                    "api_key": "sk-ds-1234567890abcdef",
+                    "models": ["deepseek-reasoner", "deepseek-chat", "deepseek-chat"],
+                }
+            )
+            self.assertEqual(saved["id"], "deepseek")
+            self.assertEqual(saved["kind"], "deepseek")
+            self.assertEqual(saved["base_url"], "https://api.deepseek.com")
+            self.assertEqual(saved["models"], ["deepseek-reasoner", "deepseek-chat"])
+            self.assertEqual(saved["api_key_masked"], "sk-d****cdef")
+            self.assertNotIn("api_key", saved)
+            self.assertNotIn("1234567890ab", json.dumps(saved))
+
+            # Updating without changing key preserves the stored secret.
+            updated = store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek V3/R1",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": mask_api_key("sk-ds-1234567890abcdef"),
+                    "models": ["deepseek-reasoner"],
+                }
+            )
+            self.assertEqual(updated["name"], "DeepSeek V3/R1")
+            self.assertEqual(store.get_raw("deepseek")["api_key"], "sk-ds-1234567890abcdef")
+
+            with self.assertRaises(ValueError):
+                store.upsert({"id": "codex", "base_url": "https://example.com", "api_key": "sk-123", "models": ["x"]})
+
+            with mock.patch.dict(os.environ, {"TEST_DS_KEY": "sk-env-secret-9999"}):
+                self.assertEqual(resolve_api_key("env:TEST_DS_KEY"), "sk-env-secret-9999")
+                self.assertEqual(mask_api_key("env:TEST_DS_KEY"), "env:TEST_DS_KEY")
+
+            store.toggle("deepseek", False)
+            self.assertFalse(store.list_public()[0]["enabled"])
+            self.assertTrue(store.delete("deepseek"))
+            self.assertEqual(store.list_public(), [])
+
+    def test_deepseek_sse_streaming_routing_and_followup_threads(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        class FakeSSEResponse:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+                self.status = 200
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProviderStore(Path(tmp) / "providers.json")
+            store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": "sk-secret-key-for-unit-test",
+                    "models": ["deepseek-reasoner", "deepseek-chat"],
+                }
+            )
+            client = codex_client.CodexAppServerClient()
+            client._jobs_path = Path(tmp) / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.telemetry = codex_client.TelemetryStore(Path(tmp) / "telemetry.jsonl")
+            client.providers = ProviderManager(store=store, telemetry=client.telemetry)
+
+            # list_models merges official Codex + DeepSeek models
+            with (
+                mock.patch.object(client, "ensure_started"),
+                mock.patch.object(client, "_request", return_value={"data": [{"id": "gpt-6.2-sol", "isDefault": True}]}),
+                mock.patch.object(codex_mcp_client, "read_codex_defaults", return_value={"default_model": "gpt-6.2-sol"}),
+                mock.patch.object(codex_client.CodexAppServerClient, "codex_exe", new_callable=mock.PropertyMock, return_value="codex.exe"),
+            ):
+                listed = client.list_models()
+            ids = [m["id"] for m in listed["models"]]
+            self.assertIn("gpt-6.2-sol", ids)
+            self.assertIn("deepseek/deepseek-reasoner", ids)
+            self.assertIn("deepseek/deepseek-chat", ids)
+
+            # run_task rejects third-party provider clearly
+            with self.assertRaisesRegex(ValueError, "codex_ask"):
+                client.run_task(prompt="edit", cwd=tmp, model="deepseek/deepseek-chat")
+
+            turn1_sse = [
+                b'data: {"choices":[{"delta":{"reasoning_content":"Let me analyze step 1."}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"DeepSeek "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"conclusion."}}],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_cache_hit_tokens":60,"completion_tokens_details":{"reasoning_tokens":30},"total_tokens":165}}\n',
+                b"data: [DONE]\n",
+            ]
+            turn2_sse = [
+                b'data: {"choices":[{"delta":{"content":"Follow-up answer."}}],"usage":{"prompt_tokens":180,"completion_tokens":20,"total_tokens":200}}\n',
+                b"data: [DONE]\n",
+            ]
+            seen_payloads: list[dict] = []
+
+            def fake_urlopen(req, timeout=None):
+                seen_payloads.append(json.loads(req.data.decode("utf-8")))
+                return FakeSSEResponse(turn1_sse if len(seen_payloads) == 1 else turn2_sse)
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen):
+                res1 = client.ask(prompt="Compare architectures", model="deepseek/deepseek-reasoner")
+                self.assertEqual(res1["status"], "completed")
+                self.assertEqual(res1["provider"], "deepseek")
+                self.assertEqual(res1["model"], "deepseek/deepseek-reasoner")
+                self.assertEqual(res1["reasoning_effort"], "reasoning")
+                self.assertEqual(res1["text"], "DeepSeek conclusion.")
+                self.assertEqual(res1["token_usage"]["reasoning_output_tokens"], 30)
+                self.assertTrue(res1["thread_id"].startswith("ext-deepseek-"))
+
+                # Follow-up turn routes via thread_id even without repeating model
+                res2 = client.ask(prompt="Elaborate point 2", thread_id=res1["thread_id"])
+                self.assertEqual(res2["text"], "Follow-up answer.")
+                self.assertEqual(len(seen_payloads[1]["messages"]), 3)
+                self.assertEqual(seen_payloads[1]["messages"][1]["content"], "DeepSeek conclusion.")
+
+            threads = client.manage_threads("list")
+            self.assertEqual(threads["count"], 1)
+            self.assertEqual(threads["threads"][0]["provider"], "deepseek")
+            self.assertEqual(threads["threads"][0]["turn_count"], 2)
+
+            closed = client.manage_threads("close", thread_id=res1["thread_id"])
+            self.assertTrue(closed["closed"])
+            self.assertEqual(client.manage_threads("list")["count"], 0)
+
+            deadline = time.monotonic() + 2.0
+            snap = client.telemetry.get_snapshot()
+            while (snap["stats"]["total_calls"] < 2 or snap["active_calls"]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap = client.telemetry.get_snapshot()
+            self.assertEqual(snap["stats"]["total_calls"], 2)
+            self.assertEqual(snap["history"][0]["provider"], "deepseek")
+            client.shutdown()
 
 
 if __name__ == "__main__":

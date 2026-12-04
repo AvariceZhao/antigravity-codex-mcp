@@ -16,11 +16,15 @@ from codex_mcp.git_audit import (
     compute_git_delta,
     get_git_status_map,
 )
+from codex_mcp.providers import PROVIDER_PRESETS, ProviderManager, ProviderStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 __all__ = [
     "__version__",
     "CodexAppServerClient",
+    "ProviderManager",
+    "ProviderStore",
+    "PROVIDER_PRESETS",
     "TelemetryStore",
     "find_codex_exe",
     "read_codex_defaults",

@@ -37,7 +37,7 @@
 
 ---
 
-## Interface Preview (v2.2 Frosted Graphite · 7-State Morphing Orb + Micro-Interactions + 5h/Weekly Quota)
+## Interface Preview (v3.0 Dual-Engine Providers · DeepSeek Preset + 7-State Morphing Orb + 5h/Weekly Quota)
 
 Clean separation of concerns: the **right auxiliary pane (`codex_open_status`)** shows only active/latest task execution with a compact 36px **7-state phase-aware morphing orb**, while the **global dashboard (`codex_open_monitor`)** presents 28px mini ring quota gauges, 7-day charts with frosted tooltips, history, and thread controls—all with zero-flicker DOM diffing and automatic background sleep.
 
@@ -57,6 +57,15 @@ Reads live subscription rate limits directly from OpenAI's official local `codex
 
 ### Global Dashboard — Dark Theme
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
+
+### Third-Party / Relay Providers & DeepSeek Support (v3.0)
+
+Run **DeepSeek Official** (`https://api.deepseek.com`, `deepseek-reasoner` & `deepseek-chat`) or any OpenAI-compatible relay alongside Official Codex in strict isolation without modifying `~/.codex/config.toml`:
+- **Zero-Dependency SSE Engine (`codex_mcp/providers.py`)**: Streams `/v1/chat/completions`, captures DeepSeek `reasoning_content` + `usage` tokens, supports multi-turn `ext-*` `thread_id` follow-ups, and renews idle timeouts on active chunks.
+- **Key Isolation & Masking**: Stored locally in `~/.gemini/config/codex-mcp-providers.json` (supporting raw keys or `env:VAR_NAME`), managed exclusively via the app-only `codex_app_providers` tool so main LLMs never see raw secrets.
+- **Autonomous Routing**: Enabled provider models appear in `codex_list_models` under `<provider_id>/<model_id>` (e.g., `deepseek/deepseek-reasoner`) and route automatically in `codex_ask` with unified telemetry and source badges.
+
+![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 
 ---
 

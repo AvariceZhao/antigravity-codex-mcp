@@ -2,6 +2,14 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [3.0.0] - 2026-12-05
+
+### Added
+- **Dual-Engine Third-Party / Relay API & DeepSeek Support (`codex_mcp/providers.py`)**: Added a zero-dependency OpenAI-compatible HTTP/SSE provider engine alongside Official Codex without modifying `~/.codex/config.toml`. Includes one-click presets for **DeepSeek Official** (`deepseek-reasoner`, `deepseek-chat`), **OpenRouter**, and **Custom Relays**.
+- **Strict Secret Isolation (`codex_app_providers`)**: Stored provider configs locally in `~/.gemini/config/codex-mcp-providers.json` (`CODEX_PROVIDERS_FILE` override) with support for `env:VAR_NAME` references and masked key output (`sk-****xxxx`)—raw keys are never exposed to the main LLM.
+- **Autonomous Namespaced Routing & Multi-Turn Threads**: `codex_list_models` merges enabled provider models under `<provider_id>/<model_id>` (e.g., `deepseek/deepseek-reasoner`); `codex_ask` routes automatically by prefix or `ext-*` `thread_id`, parses DeepSeek `reasoning_content`, tracks `usage` tokens, and integrates with `codex_manage_threads`.
+- **Codex Monitor Providers Tab & Source Badges (`ui/src/dashboard.ts`)**: Added the new「模型源 / Providers」tab with protected Official Codex card, DeepSeek/relay cards, enable toggles, live connectivity testing, Add/Edit modal with tag editor, and provider badges/filters in Overview, Timeline, and System tabs.
+
 ## [2.2.0] - 2026-12-02
 
 ### Added

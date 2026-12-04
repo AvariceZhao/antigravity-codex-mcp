@@ -52,7 +52,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_list_models",
         "description": (
-            "List locally available OpenAI Codex models, supported reasoning efforts, "
+            "List locally available Official OpenAI Codex models plus enabled third-party/relay "
+            "provider models (namespaced as `<provider_id>/<model_id>`, e.g. `deepseek/deepseek-reasoner`), "
             "configured default model/effort, and detected codex.exe path."
         ),
         "inputSchema": {
@@ -69,15 +70,16 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_ask",
         "description": (
-            "Ask local Codex a read-only question, architectural second opinion, "
-            "root-cause diagnosis, or code review. Always returns the exact Codex model "
+            "Ask local Official Codex or an enabled third-party/relay model (via `<provider_id>/<model_id>`, "
+            "such as `deepseek/deepseek-reasoner` or `deepseek/deepseek-chat`) a read-only question, "
+            "architectural second opinion, root-cause diagnosis, or code review. Always returns the exact model "
             "and reasoning effort used, plus thread_id for follow-up turns." + SYNC_HANDOFF_DESCRIPTION
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
-                "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
+                "model": {"type": "string", "description": "Optional Official Codex model id or namespaced third-party model (e.g. gpt-6.2-sol, deepseek/deepseek-reasoner, deepseek/deepseek-chat)."},
                 "reasoning_effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -329,6 +331,27 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "codex_app_providers",
+        "description": "App-only tool: list, save, toggle, delete, or test third-party / relay OpenAI-compatible API providers with masked API keys.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "save", "delete", "toggle", "test"]},
+                "provider_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "provider": {"type": "object"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "openWorldHint": True,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
@@ -390,6 +413,8 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         p = (data.get("primary") or {}).get("remaining_percent")
         s = (data.get("secondary") or {}).get("remaining_percent")
         header = f"[Codex Quota | 5h Remaining: {p}% | Weekly Remaining: {s}%]"
+    elif tool_name == "codex_app_providers":
+        header = f"[Codex Providers Action: {data.get('action')} | Count: {len(data.get('providers') or [])}]"
     else:
         model = data.get("model") or "unknown"
         effort = data.get("reasoning_effort") or "unknown"
@@ -516,6 +541,13 @@ def _call_tool(
         return client.run_doctor()
     if name == "codex_app_quota":
         return client.get_rate_limits(force=bool(args.get("force", False)))
+    if name == "codex_app_providers":
+        return client.manage_providers(
+            action=_require_str(args, "action"),
+            provider_id=args.get("provider_id"),
+            enabled=args.get("enabled"),
+            provider=args.get("provider"),
+        )
     raise LookupError(f"Unknown tool: {name}")
 
 
