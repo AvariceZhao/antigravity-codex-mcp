@@ -34,7 +34,7 @@ Codex 可以直接读取 `cwd` 下的代码文件，因此 `prompt` 应简洁结
 ## 4. 串行工作区安全与多轮返工闭环
 
 1. **串行写入原则**：在 `codex_run_task`（或 `codex_start_task` 运行期间）对目标 `cwd` 执行 `workspace-write` 时，Antigravity Executor **不得同时修改同一工作区文件**。
-2. **异步长任务**：若使用 `codex_start_task`，获取 `job_id` 后通过 `codex_task_status` 轮询直到 `completed` 或 `failed`。
+2. **后台任务交接**：`codex_run_task` 返回 `status="running"` 和 `job_id` 后，Codex 仍在后台运行，可能继续写入。同 `codex_start_task` 一样，使用 `codex_task_status(job_id=..., wait_sec=120)` 长轮询，等到 `completed`、`failed` 或 `cancelled` 后再操作同一工作区。
 3. **结果审计与本地验收**：
    - 检查返回的 `changed_files` 与 `diff_stat`，确认没有越界修改。
    - 在本地运行计划指定的测试或编译命令验证结果。
