@@ -20,15 +20,10 @@ class TaskSafetyTests(unittest.TestCase):
         self.client = CodexAppServerClient()
         self.client._jobs_path = Path(self.tmp) / 'jobs.json'
         self.client._jobs.clear()
+        self.client._finished_jobs.clear()
+        self.client._job_events.clear()
         self.client.telemetry = TelemetryStore(Path(self.tmp) / 'telemetry.jsonl')
         self.addCleanup(self.client.shutdown)
-
-    def test_reused_thread_rejects_permission_or_directory_change(self):
-        self.client._threads['t'] = {'cwd': self.tmp, 'sandbox': 'workspace-write'}
-        for cwd, sandbox in [(self.tmp, 'read-only'), ('/other', 'workspace-write')]:
-            with self.assertRaises(ValueError):
-                self.client._start_or_resume_thread(cwd=cwd, sandbox=sandbox, model=None,
-                                                     reasoning_effort=None, thread_id='t')
 
     def wait_done(self, job_id):
         deadline = time.monotonic() + 3
@@ -67,7 +62,7 @@ class TaskSafetyTests(unittest.TestCase):
             self.client.start_task(prompt='test', cwd=self.tmp)
 
     def test_restart_marks_unfinished_job_interrupted(self):
-        self.client._jobs_path.write_text(json.dumps([{'job_id': 'j', 'status': 'running'}]))
+        self.client._jobs_path.write_text(json.dumps([{'job_id': 'j', 'status': 'running', 'model': None, 'reasoning_effort': None, 'sandbox': 'read-only', 'thread_id': None, 'turn_id': None, 'cwd': self.tmp, 'progress_note': '', 'result': None, 'error': None, 'steps': []}]))
         self.client._restore_jobs()
         self.assertEqual(self.client.task_status('j')['status'], 'interrupted')
 
@@ -128,3 +123,36 @@ class TaskSafetyTests(unittest.TestCase):
             self.assertEqual(self.wait_done(job['job_id'])['status'], 'cancelled')
         record = self.client.telemetry.get_snapshot()['history'][0]
         self.assertEqual(record['status'], 'cancelled')
+
+    def test_completed_job_survives_restart_and_supports_long_poll(self):
+        with patch.object(self.client, '_execute_turn', return_value={'text': 'saved result'}):
+            job = self.client.start_task(prompt='test', cwd=self.tmp)
+            self.client.task_status(job['job_id'], wait_sec=2)
+        # Read the actual persisted record, including exception sanitization.
+        self.client._jobs.clear()
+        self.client._job_events.clear()
+        self.client._finished_jobs.clear()
+        self.client._restore_jobs()
+        restored = self.client.task_status(job['job_id'], wait_sec=1)
+        self.assertEqual(restored['status'], 'completed')
+        self.assertEqual(restored['result']['text'], 'saved result')
+
+    def test_failed_interrupt_keeps_task_cancelling_until_execution_finishes(self):
+        entered, release = threading.Event(), threading.Event()
+        def execute(**kwargs):
+            kwargs['progress_cb']('thread', 'turn', None, None, 'inProgress', 'running')
+            entered.set()
+            release.wait(3)
+            return {'text': 'finished before interruption'}
+        with patch.object(self.client, '_execute_turn', side_effect=execute), patch.object(
+                self.client, '_request', side_effect=RuntimeError('transport unavailable')):
+            job = self.client.start_task(prompt='test', cwd=self.tmp)
+            try:
+                self.assertTrue(entered.wait(2))
+                snapshot = self.client.cancel_task(job['job_id'])
+                self.assertEqual(snapshot['status'], 'cancelling')
+                self.assertIn('not confirmed', snapshot['error'])
+                self.assertFalse(self.client._job_events[job['job_id']].is_set())
+            finally:
+                release.set()
+            self.assertEqual(self.wait_done(job['job_id'])['status'], 'completed')

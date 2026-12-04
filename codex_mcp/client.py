@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 import json
@@ -39,6 +39,25 @@ _ITEM_LABELS = {
 }
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SYNC_WAIT_SEC = 120.0
+MAX_SAFE_WAIT_SEC = 150.0
+MAX_FINISHED_JOBS = 200
+
+
+def _validate_wait(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MAX_SAFE_WAIT_SEC:
+        raise ValueError(f"Parameter '{name}' must be a number between 0 and {MAX_SAFE_WAIT_SEC:g}.")
+    return float(value)
+
+
+def _resolve_sync_wait(sync_wait_sec: float | None) -> float:
+    if sync_wait_sec is None:
+        raw = os.environ.get("CODEX_MCP_SYNC_WAIT_SEC", "").strip()
+        try:
+            sync_wait_sec = float(raw) if raw else DEFAULT_SYNC_WAIT_SEC
+        except ValueError:
+            raise ValueError("CODEX_MCP_SYNC_WAIT_SEC must be a number between 0 and 150.") from None
+    return _validate_wait(sync_wait_sec, "sync_wait_sec")
 
 
 def _resolve_timeout(explicit: float | None, fallback: float) -> float:
@@ -55,8 +74,8 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
-class TaskCancelled(RuntimeError):
-    """A queued task was cancelled or its interrupted turn has stopped."""
+class _JobCancelledError(Exception):
+    pass
 
 
 class _PendingRequest:
@@ -83,9 +102,12 @@ class CodexAppServerClient:
         self._thread_lock_users: dict[str, int] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
-        self._jobs: dict[str, dict[str, Any]] = {}
         self._job_slots = threading.BoundedSemaphore(16)
         self._workspace_locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._job_events: dict[str, threading.Event] = {}
+        self._finished_jobs: deque[str] = deque()
+        self._job_progress_sinks: dict[str, dict[object, Callable[[str], None]]] = {}
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
@@ -107,15 +129,21 @@ class CodexAppServerClient:
                     job["error"] = "Service restarted; execution outcome is unknown. Inspect the workspace before retrying."
                 job["started_at"] = time.monotonic()
                 job["finished_at"] = job["started_at"]
+                job["exception"] = None
                 self._jobs[job["job_id"]] = job
+                event = self._job_events[job["job_id"]] = threading.Event()
+                event.set()
+                self._finished_jobs.append(job["job_id"])
         except (OSError, ValueError, TypeError, KeyError):
             self._jobs.clear()
+            self._job_events.clear()
+            self._finished_jobs.clear()
 
     def _save_jobs_locked(self) -> None:
         try:
             self._jobs_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._jobs_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(list(self._jobs.values())[-200:], ensure_ascii=False), encoding="utf-8")
+            temporary.write_text(json.dumps([{k: v for k, v in job.items() if k != "exception"} for job in self._jobs.values()], ensure_ascii=False), encoding="utf-8")
             temporary.replace(self._jobs_path)
         except OSError as exc:
             raise RuntimeError(f"Cannot persist task records: {exc}") from exc
@@ -127,10 +155,10 @@ class CodexAppServerClient:
         return self._resolved_exe
 
     def _get_ask_cwd(self) -> str:
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
+        with self._state_lock:
+            if not self._ask_cwd or not os.path.isdir(self._ask_cwd):
+                self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
             return self._ask_cwd
-        self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
-        return self._ask_cwd
 
     def _allow_api_key(self) -> bool:
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
@@ -493,13 +521,6 @@ class CodexAppServerClient:
                 else:
                     self._workspace_locks[key] = (lock, users - 1)
 
-    @staticmethod
-    def _validate_thread_context(meta: dict[str, Any], cwd: str, sandbox: str) -> None:
-        if (meta.get("sandbox") != sandbox or
-                os.path.normcase(os.path.realpath(meta.get("cwd") or "")) !=
-                os.path.normcase(os.path.realpath(cwd))):
-            raise ValueError("Thread cwd or sandbox differs from the request; start a new thread.")
-
     def _start_or_resume_thread(
         self,
         *,
@@ -513,7 +534,6 @@ class CodexAppServerClient:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
             if tracked is not None:
-                self._validate_thread_context(tracked, cwd, sandbox)
                 return thread_id, dict(tracked)
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
@@ -522,13 +542,12 @@ class CodexAppServerClient:
                     "model": resumed.get("model"),
                     "reasoning_effort": resumed.get("reasoningEffort"),
                     "model_provider": resumed.get("modelProvider"),
-                    "sandbox": (resumed.get("sandbox") or {}).get("type") or sandbox,
+                    "sandbox": (resumed.get("sandbox") or {}).get("type"),
                     "cwd": resumed.get("cwd") or cwd,
                     "created_at": time.time(),
                     "last_used": time.time(),
                     "turn_count": 0,
                 }
-                self._validate_thread_context(meta, cwd, sandbox)
                 with self._state_lock:
                     self._threads[thread_id] = meta
                 return thread_id, dict(meta)
@@ -580,12 +599,17 @@ class CodexAppServerClient:
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
 
+        if cancel_check is not None and cancel_check():
+            raise _JobCancelledError
         self.ensure_started()
         t0 = time.monotonic()
+        if cancel_check is not None and cancel_check():
+            raise _JobCancelledError
         tid, meta = self._start_or_resume_thread(
             cwd=cwd,
             sandbox=sandbox,
@@ -596,7 +620,8 @@ class CodexAppServerClient:
 
         with self._thread_turn_lock(tid if not thread_id else None):
             return self._run_turn(
-                tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb
+                tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb,
+                thread_id=thread_id, cancel_check=cancel_check,
             )
 
     def _run_turn(
@@ -612,9 +637,14 @@ class CodexAppServerClient:
         t0: float,
         progress_cb: Any,
         milestone_cb: Any,
+        *,
+        thread_id: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
+        effective_sandbox = meta.get("sandbox")
+        sandbox_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
 
         event_queue: Queue[dict[str, Any] | None] = Queue()
         with self._state_lock:
@@ -630,13 +660,25 @@ class CodexAppServerClient:
                 "threadId": tid,
                 "input": [{"type": "text", "text": prompt}],
             }
+            if thread_id or cwd != meta.get("cwd") or effective_sandbox not in {sandbox, sandbox_type}:
+                policy = {"type": sandbox_type, "networkAccess": False}
+                if sandbox_type == "workspaceWrite":
+                    policy.update(writableRoots=[], excludeTmpdirEnvVar=False, excludeSlashTmp=False)
+                turn_params.update(sandboxPolicy=policy, cwd=cwd, approvalPolicy="never")
             if model:
                 turn_params["model"] = model
             if reasoning_effort:
                 turn_params["effort"] = reasoning_effort
 
+            if cancel_check is not None and cancel_check():
+                raise _JobCancelledError
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
             turn_id = (turn_res.get("turn") or {}).get("id")
+            if "sandboxPolicy" in turn_params:
+                effective_sandbox = sandbox_type
+                with self._state_lock:
+                    if tid in self._threads:
+                        self._threads[tid].update(sandbox=effective_sandbox, cwd=cwd)
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
 
@@ -714,7 +756,7 @@ class CodexAppServerClient:
                         continue
                     status = turn.get("status")
                     if status == "interrupted":
-                        raise TaskCancelled("Codex turn was interrupted.")
+                        raise _JobCancelledError("Codex turn was interrupted.")
                     if status != "completed":
                         err = turn.get("error") or status
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
@@ -736,7 +778,7 @@ class CodexAppServerClient:
                         "turn_id": turn.get("id") or turn_id,
                         "model": effective_model,
                         "reasoning_effort": effective_effort,
-                        "sandbox": meta.get("sandbox") or sandbox,
+                        "sandbox": effective_sandbox or sandbox,
                         "cwd": cwd,
                         "duration_ms": int((time.monotonic() - t0) * 1000),
                         "token_usage": token_usage,
@@ -747,13 +789,14 @@ class CodexAppServerClient:
                 if self._thread_queues.get(tid) is event_queue:
                     self._thread_queues.pop(tid)
 
-    def _try_interrupt(self, thread_id: str, turn_id: str | None) -> None:
+    def _try_interrupt(self, thread_id: str, turn_id: str | None) -> str | None:
         if not turn_id:
             return
         try:
             self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout_sec=5.0)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            return f"Cancellation not confirmed: {exc}"
+        return None
 
     def ask(
         self,
@@ -764,58 +807,19 @@ class CodexAppServerClient:
         thread_id: str | None = None,
         cwd: str | None = None,
         timeout_sec: float | None = None,
+        sync_wait_sec: float | None = None,
+        progress_hook: Callable[[str], None] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
-        effective_timeout = _resolve_timeout(timeout_sec, 600.0)
-        target_cwd = cwd or self._get_ask_cwd()
-        defaults = read_codex_defaults()
-        call_id = self.telemetry.start_call(
-            tool="codex_ask",
-            model=model or defaults.get("default_model"),
-            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
-            sandbox="read-only",
-            cwd=target_cwd,
-            prompt=prompt,
-            thread_id=thread_id,
+        wait_sec = _resolve_sync_wait(sync_wait_sec)
+        if deadline is None:
+            deadline = time.monotonic() + wait_sec
+        job, event, sink = self._launch_job(
+            mode="ask", tool="codex_ask", prompt=prompt, cwd=cwd or self._get_ask_cwd(),
+            sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
+            thread_id=thread_id, timeout_sec=_resolve_timeout(timeout_sec, 600.0), progress_hook=progress_hook,
         )
-        t0 = time.monotonic()
-
-        def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
-            self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
-
-        try:
-            with self._thread_turn_lock(thread_id):
-                res = self._execute_turn(
-                    prompt=prompt,
-                    cwd=target_cwd,
-                    sandbox="read-only",
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
-                    timeout_sec=effective_timeout,
-                    progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
-                )
-            self.telemetry.finish_call(
-                call_id,
-                status="completed",
-                model=res.get("model"),
-                reasoning_effort=res.get("reasoning_effort"),
-                sandbox=res.get("sandbox"),
-                cwd=res.get("cwd"),
-                thread_id=res.get("thread_id"),
-                duration_ms=res.get("duration_ms", 0),
-                token_usage=res.get("token_usage"),
-                summary_preview=res.get("text", ""),
-            )
-            return res
-        except Exception as exc:
-            self.telemetry.finish_call(
-                call_id,
-                status="failed",
-                duration_ms=int((time.monotonic() - t0) * 1000),
-                error=str(exc),
-            )
-            raise
+        return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
 
     def run_task(
         self,
@@ -829,257 +833,295 @@ class CodexAppServerClient:
         timeout_sec: float | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
-        _telemetry_tool: str = "codex_run_task",
-        _job_id: str | None = None,
+        sync_wait_sec: float | None = None,
+        progress_hook: Callable[[str], None] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
-        if sandbox not in {"read-only", "workspace-write"}:
-            raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
-        effective_timeout = _resolve_timeout(timeout_sec, 900.0)
-
-        defaults = read_codex_defaults()
-        call_id = self.telemetry.start_call(
-            tool=_telemetry_tool,
-            model=model or defaults.get("default_model"),
-            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
-            sandbox=sandbox,
-            cwd=cwd,
-            prompt=prompt,
-            thread_id=thread_id,
-            job_id=_job_id,
+        wait_sec = _resolve_sync_wait(sync_wait_sec)
+        if deadline is None:
+            deadline = time.monotonic() + wait_sec
+        job, event, sink = self._launch_job(
+            mode="task", tool="codex_run_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
+            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id,
+            timeout_sec=_resolve_timeout(timeout_sec, 900.0), progress_hook=progress_hook,
+            progress_cb=progress_cb, milestone_cb=milestone_cb,
         )
-        t0 = time.monotonic()
-
-        def _combined_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
-            self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
-            if progress_cb:
-                progress_cb(tid, turn_id, m, e, st, note)
-
-        def _combined_milestone(kind: str, label: str) -> None:
-            self.telemetry.record_step(call_id, kind, label)
-            if milestone_cb:
-                milestone_cb(kind, label)
-
-        try:
-            with self._workspace_lock(cwd, sandbox == "workspace-write"), self._thread_turn_lock(thread_id):
-                if _job_id:
-                    with self._state_lock:
-                        if self._jobs[_job_id]["status"] in {"cancelling", "cancelled"}:
-                            raise TaskCancelled("Task cancelled before execution.")
-                before_map = get_git_status_map(cwd)
-                result = self._execute_turn(
-                    prompt=prompt,
-                    cwd=cwd,
-                    sandbox=sandbox,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
-                    timeout_sec=effective_timeout,
-                    progress_cb=_combined_progress,
-                    milestone_cb=_combined_milestone,
-                )
-                result.update(compute_git_delta(cwd, before_map))
-            self.telemetry.finish_call(
-                call_id,
-                status="completed",
-                model=result.get("model"),
-                reasoning_effort=result.get("reasoning_effort"),
-                sandbox=result.get("sandbox"),
-                cwd=result.get("cwd"),
-                thread_id=result.get("thread_id"),
-                duration_ms=result.get("duration_ms", 0),
-                token_usage=result.get("token_usage"),
-                summary_preview=result.get("text", ""),
-                changed_files=result.get("changed_files"),
-                diff_stat=result.get("diff_stat", ""),
-            )
-            return result
-        except Exception as exc:
-            self.telemetry.finish_call(
-                call_id,
-                status="cancelled" if isinstance(exc, TaskCancelled) else "failed",
-                duration_ms=int((time.monotonic() - t0) * 1000),
-                error=str(exc),
-            )
-            raise
+        return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
 
     def start_task(
         self,
         *,
         prompt: str,
-        cwd: str,
+        cwd: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        if not os.path.isdir(cwd):
-            raise ValueError(f"Working directory does not exist: {cwd}")
+        if cwd is None:
+            if sandbox == "workspace-write":
+                raise ValueError("cwd is required when sandbox is 'workspace-write'")
+            if sandbox == "read-only":
+                cwd = self._get_ask_cwd()
+        job, _, _ = self._launch_job(
+            mode="task", tool="codex_start_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
+            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id,
+            timeout_sec=_resolve_timeout(timeout_sec, 1800.0),
+        )
+        with self._state_lock:
+            return {
+                "job_id": job["job_id"], "status": "running", "cwd": cwd, "sandbox": sandbox,
+                "model": job["model"], "reasoning_effort": job["reasoning_effort"], "thread_id": thread_id,
+                "progress_note": "starting", "steps": [], "next_action": self._job_next_action(job["job_id"]),
+            }
+
+    def _launch_job(
+        self, *, mode: str, tool: str, prompt: str, cwd: str | None, sandbox: str,
+        model: str | None, reasoning_effort: str | None, thread_id: str | None, timeout_sec: float,
+        progress_hook: Callable[[str], None] | None = None, progress_cb: Any = None, milestone_cb: Any = None,
+    ) -> tuple[dict[str, Any], threading.Event, object]:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
-        effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
-
+        if cwd is None or not os.path.isdir(cwd):
+            raise ValueError(f"Working directory does not exist: {cwd}")
+        defaults = read_codex_defaults()
         if not self._job_slots.acquire(blocking=False):
             raise RuntimeError("Task capacity reached (16); wait for a task to finish.")
-        defaults = read_codex_defaults()
-        expected_model = model or defaults.get("default_model")
-        expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
         job_id = uuid.uuid4().hex[:10]
-
+        done_event = threading.Event()
+        sink = object()
         job: dict[str, Any] = {
-            "job_id": job_id,
-            "status": "queued",
-            "cwd": cwd,
-            "sandbox": sandbox,
-            "model": expected_model,
-            "reasoning_effort": expected_effort,
-            "thread_id": thread_id,
-            "turn_id": None,
-            "started_at": time.monotonic(),
-            "progress_note": "starting",
-            "steps": [],
-            "result": None,
-            "error": None,
+            "job_id": job_id, "tool": tool, "status": "running", "cwd": cwd, "sandbox": sandbox,
+            "model": model or defaults.get("default_model"),
+            "reasoning_effort": reasoning_effort or defaults.get("default_reasoning_effort"),
+            "thread_id": thread_id, "turn_id": None, "started_at": time.monotonic(),
+            "progress_note": "starting", "steps": [], "result": None, "error": None,
         }
+        call_id = job["call_id"] = self.telemetry.start_call(
+            tool=tool, model=job["model"], reasoning_effort=job["reasoning_effort"], sandbox=sandbox,
+            cwd=cwd, prompt=prompt, thread_id=thread_id, job_id=job_id,
+        )
         with self._state_lock:
-            terminal = [key for key, value in self._jobs.items()
-                        if value["status"] in {"completed", "failed", "cancelled", "interrupted"}]
-            for key in terminal[:-199]:
-                del self._jobs[key]
             self._jobs[job_id] = job
+            self._job_events[job_id] = done_event
             try:
                 self._save_jobs_locked()
             except RuntimeError:
                 del self._jobs[job_id]
+                del self._job_events[job_id]
                 self._job_slots.release()
                 raise
+            if progress_hook is not None:
+                self._job_progress_sinks[job_id] = {sink: progress_hook}
 
-        def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
+        def on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
             with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
-                    return
-                if j["status"] in {"cancelling", "cancelled"}:
-                    if turn_id is None:
-                        raise TaskCancelled("Task cancelled before turn start.")
-                    cancel = True
-                else:
-                    cancel = False
-                    j["status"] = "running"
-                j["thread_id"] = tid
+                first_turn_id = bool(turn_id and not job["turn_id"])
                 if turn_id:
-                    j["turn_id"] = turn_id
-                if m:
-                    j["model"] = m
-                if e:
-                    j["reasoning_effort"] = e
-                if note:
-                    j["progress_note"] = note
-            if cancel and turn_id:
-                try:
-                    self._request("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout_sec=5.0)
-                except RuntimeError as exc:
-                    with self._state_lock:
-                        j["error"] = f"Cancellation not confirmed: {exc}"
+                    job["turn_id"] = turn_id
+                cancelled = job["status"] in {"cancelling", "cancelled"}
+                job["thread_id"] = tid
+                if not cancelled:
+                    if m:
+                        job["model"] = m
+                    if e:
+                        job["reasoning_effort"] = e
+                    if note:
+                        job["progress_note"] = note
+                    hooks = tuple(self._job_progress_sinks.get(job_id, {}).values())
+            if cancelled:
+                if first_turn_id:
+                    error = self._try_interrupt(tid, turn_id)
+                    if error:
+                        with self._state_lock:
+                            job["error"] = error
+                return
+            self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
+            if progress_cb:
+                progress_cb(tid, turn_id, m, e, st, note)
+            if note:
+                for hook in hooks:
+                    try:
+                        hook(note)
+                    except Exception:
+                        # A failed notification must not abort the turn.
+                        continue
 
-        def _on_milestone(kind: str, label: str) -> None:
+        def on_milestone(kind: str, label: str) -> None:
             with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
+                if job["status"] != "running":
                     return
-                steps: list[dict[str, str]] = j["steps"]
-                steps.append(
-                    {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
-                )
+                steps = job["steps"]
+                steps.append({"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label})
                 del steps[:-12]
+            self.telemetry.record_step(call_id, kind, label)
+            if milestone_cb:
+                milestone_cb(kind, label)
 
-        def _worker() -> None:
+        def is_cancelled() -> bool:
+            with self._state_lock:
+                return job["status"] in {"cancelling", "cancelled"}
+
+        def worker() -> None:
             try:
-                res = self.run_task(
-                    prompt=prompt,
-                    cwd=cwd,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    sandbox=sandbox,
-                    thread_id=thread_id,
-                    timeout_sec=effective_timeout,
-                    progress_cb=_on_progress,
-                    milestone_cb=_on_milestone,
-                    _telemetry_tool="codex_start_task",
-                    _job_id=job_id,
-                )
+                with self._workspace_lock(cwd, mode == "task" and sandbox == "workspace-write"), self._thread_turn_lock(thread_id):
+                    if is_cancelled():
+                        raise _JobCancelledError
+                    if mode == "task":
+                        before_map = get_git_status_map(cwd)
+                        if is_cancelled():
+                            raise _JobCancelledError
+                    result = self._execute_turn(
+                        prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
+                        thread_id=thread_id, timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
+                        cancel_check=is_cancelled,
+                    )
+                    if mode == "task":
+                        result.update(compute_git_delta(cwd, before_map))
+                    with self._state_lock:
+                        payload = self._finish_job_locked(job, "completed", result=result)
+            except _JobCancelledError as exc:
                 with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j:
-                        j["status"] = "completed"
-                        j["model"] = res.get("model")
-                        j["reasoning_effort"] = res.get("reasoning_effort")
-                        j["thread_id"] = res.get("thread_id")
-                        j["turn_id"] = res.get("turn_id")
-                        j["result"] = res
+                    payload = self._finish_job_locked(job, "cancelled", exception=exc)
             except Exception as exc:
                 with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j:
-                        j["status"] = "cancelled" if isinstance(exc, TaskCancelled) else "failed"
-                        j["error"] = str(exc)
+                    payload = self._finish_job_locked(job, "failed", exception=exc)
             finally:
-                with self._state_lock:
-                    if job_id in self._jobs:
-                        self._jobs[job_id]["finished_at"] = time.monotonic()
-                    try:
-                        self._save_jobs_locked()
-                    except RuntimeError as exc:
-                        self._jobs[job_id]["error"] = str(exc)
                 self._job_slots.release()
+            self._flush_telemetry_finish(payload)
 
         try:
-            threading.Thread(target=_worker, daemon=True).start()
-        except Exception:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as exc:
             with self._state_lock:
-                self._jobs[job_id]["status"] = "failed"
-                self._save_jobs_locked()
+                payload = self._finish_job_locked(job, "failed", exception=exc)
             self._job_slots.release()
-            raise
+            self._flush_telemetry_finish(payload)
+        return job, done_event, sink
+
+    def _finish_job_locked(
+        self, job: dict[str, Any], status: str, *, result: dict[str, Any] | None = None,
+        exception: Exception | None = None,
+    ) -> dict[str, Any] | None:
+        if job["status"] not in {"running", "cancelling"}:
+            return None
+        job_id = job["job_id"]
+        job["finished_at"] = time.monotonic()
+        job.update(status=status, result=result, error=str(exception) if exception is not None else None, exception=exception)
+        fields = result or {}
+        for key in ("model", "reasoning_effort", "thread_id", "turn_id"):
+            if key in fields:
+                job[key] = fields[key]
+        self._job_progress_sinks.pop(job_id, None)
+        self._finished_jobs.append(job_id)
+        if len(self._finished_jobs) > MAX_FINISHED_JOBS:
+            oldest = self._finished_jobs.popleft()
+            del self._jobs[oldest]
+            del self._job_events[oldest]
+        self._job_events[job_id].set()
+        try:
+            self._save_jobs_locked()
+        except RuntimeError as exc:
+            job["error"] = str(exc)
         return {
-            "job_id": job_id,
-            "status": "queued",
-            "model": expected_model,
-            "reasoning_effort": expected_effort,
-            "sandbox": sandbox,
-            "thread_id": thread_id,
-            "cwd": cwd,
-            "progress_note": "starting",
-            "steps": [],
+            "call_id": job["call_id"], "status": status, "model": fields.get("model"),
+            "reasoning_effort": fields.get("reasoning_effort"), "sandbox": fields.get("sandbox"),
+            "cwd": fields.get("cwd"), "thread_id": fields.get("thread_id"),
+            "duration_ms": fields.get("duration_ms", 0) if result is not None else self._job_elapsed_ms(job),
+            "token_usage": fields.get("token_usage"), "summary_preview": fields.get("text", ""),
+            "changed_files": fields.get("changed_files"), "diff_stat": fields.get("diff_stat", ""), "error": job["error"],
         }
 
-    def task_status(self, job_id: str) -> dict[str, Any]:
+    def _flush_telemetry_finish(self, payload: dict[str, Any] | None) -> None:
+        if payload is not None:
+            try:
+                self.telemetry.finish_call(**payload)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _job_elapsed_ms(job: dict[str, Any]) -> int:
+        return int((job.get("finished_at", time.monotonic()) - job["started_at"]) * 1000)
+
+    @staticmethod
+    def _job_next_action(job_id: str) -> str:
+        return (
+            f"Task is still running in the background. Call codex_task_status(job_id='{job_id}', wait_sec=120) "
+            "to wait for completion without hitting the 180s MCP timeout."
+        )
+
+    def _job_snapshot_locked(self, job: dict[str, Any]) -> dict[str, Any]:
+        keys = ("job_id", "status", "model", "reasoning_effort", "sandbox", "thread_id", "turn_id", "cwd",
+                "progress_note", "result", "error")
+        snapshot = {key: job[key] for key in keys}
+        snapshot["elapsed_ms"] = self._job_elapsed_ms(job)
+        snapshot["steps"] = [dict(step) for step in job["steps"]]
+        if job["status"] in {"running", "cancelling"}:
+            snapshot["next_action"] = self._job_next_action(job["job_id"])
+        return snapshot
+
+    def _wait_for_job(
+        self, job: dict[str, Any], event: threading.Event, sink: object, wait_sec: float,
+        deadline: float, *, handoff: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            event.wait(timeout=max(0.0, min(wait_sec, deadline - time.monotonic())))
+            with self._state_lock:
+                if not handoff:
+                    return self._job_snapshot_locked(job)
+                if job["status"] == "completed":
+                    return job["result"]
+                if job["status"] in {"failed", "interrupted"}:
+                    raise job.get("exception") or RuntimeError(job["error"] or "Task interrupted.")
+                if job["status"] == "cancelled":
+                    raise RuntimeError("Task was cancelled.")
+                snapshot = self._job_snapshot_locked(job)
+                for key in ("result", "error", "turn_id"):
+                    del snapshot[key]
+                return {**snapshot, "handoff": True, "tool": job["tool"]}
+        finally:
+            with self._state_lock:
+                job_id = job["job_id"]
+                sinks = self._job_progress_sinks.get(job_id)
+                if sinks is not None:
+                    sinks.pop(sink, None)
+                    if not sinks:
+                        del self._job_progress_sinks[job_id]
+
+    def task_status(
+        self, job_id: str, *, wait_sec: float = 0.0, progress_hook: Callable[[str], None] | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        wait_sec = _validate_wait(wait_sec, "wait_sec")
+        if deadline is None:
+            deadline = time.monotonic() + wait_sec
+        sink = object()
         with self._state_lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if job is None:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            snapshot = dict(job)
-            snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
-        snapshot["elapsed_ms"] = int((snapshot.pop("finished_at", time.monotonic()) - snapshot.pop("started_at")) * 1000)
-        return snapshot
+            if wait_sec == 0 or job["status"] not in {"running", "cancelling"}:
+                return self._job_snapshot_locked(job)
+            event = self._job_events[job_id]
+            if progress_hook is not None:
+                self._job_progress_sinks.setdefault(job_id, {})[sink] = progress_hook
+        return self._wait_for_job(job, event, sink, wait_sec, deadline)
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if job is None:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            tid = job.get("thread_id")
-            turn_id = job.get("turn_id")
-            if job["status"] in {"queued", "running", "cancelling"}:
-                job["status"] = "cancelling"
-            else:
-                tid = turn_id = None
+            if job["status"] != "running":
+                return self._job_snapshot_locked(job)
+            tid, turn_id = job["thread_id"], job["turn_id"]
+            job["status"] = "cancelling"
         if tid and turn_id:
-            try:
-                self._request("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout_sec=5.0)
-            except RuntimeError as exc:
+            error = self._try_interrupt(tid, turn_id)
+            if error:
                 with self._state_lock:
-                    job["error"] = f"Cancellation not confirmed: {exc}"
+                    job["error"] = error
         return self.task_status(job_id)
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:

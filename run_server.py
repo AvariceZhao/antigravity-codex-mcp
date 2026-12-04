@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
+from codex_mcp.client import DEFAULT_SYNC_WAIT_SEC, MAX_SAFE_WAIT_SEC, _resolve_sync_wait, _validate_wait
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
@@ -20,6 +23,13 @@ DASHBOARD_URI = "ui://codex/dashboard.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
 MAX_STRUCTURED_BYTES = 512 * 1024
+MAX_CONCURRENT_WAITS = 6
+PROGRESS_INTERVAL_SEC = 1.0
+SYNC_WAIT_SCHEMA = {"type": "number", "minimum": 0, "maximum": MAX_SAFE_WAIT_SEC, "default": DEFAULT_SYNC_WAIT_SEC}
+SYNC_HANDOFF_DESCRIPTION = (
+    " If sync_wait_sec expires, the task continues in the background and returns status=\"running\" "
+    "with a job_id before the 180-second MCP timeout."
+)
 
 RESOURCES: list[dict[str, Any]] = [
     {
@@ -61,7 +71,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Ask local Codex a read-only question, architectural second opinion, "
             "root-cause diagnosis, or code review. Always returns the exact Codex model "
-            "and reasoning effort used, plus thread_id for follow-up turns."
+            "and reasoning effort used, plus thread_id for follow-up turns." + SYNC_HANDOFF_DESCRIPTION
         ),
         "inputSchema": {
             "type": "object",
@@ -76,6 +86,7 @@ TOOLS: list[dict[str, Any]] = [
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for multi-turn follow-up."},
                 "cwd": {"type": "string", "description": "Optional working directory for read-only inspection."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "sync_wait_sec": SYNC_WAIT_SCHEMA.copy(),
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -91,7 +102,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Delegate a coding task to local Codex sequentially in the given workspace cwd "
             "(defaults to sandbox='workspace-write'). Returns the exact Codex model and "
-            "reasoning effort used, thread_id, summary text, changed_files, and diff_stat."
+            "reasoning effort used, thread_id, summary text, changed_files, and diff_stat." + SYNC_HANDOFF_DESCRIPTION
         ),
         "inputSchema": {
             "type": "object",
@@ -111,6 +122,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 900, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "sync_wait_sec": SYNC_WAIT_SCHEMA.copy(),
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
@@ -131,7 +143,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
-                "cwd": {"type": "string", "minLength": 1},
+                "cwd": {"type": "string", "minLength": 1, "description": "Required for workspace-write. Optional for read-only."},
                 "model": {"type": "string"},
                 "reasoning_effort": {
                     "type": "string",
@@ -145,7 +157,7 @@ TOOLS: list[dict[str, Any]] = [
                 "thread_id": {"type": "string"},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
             },
-            "required": ["prompt", "cwd"],
+            "required": ["prompt"],
             "additionalProperties": False,
         },
         "annotations": {
@@ -161,6 +173,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "minLength": 1},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": MAX_SAFE_WAIT_SEC, "default": 0},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -334,14 +347,20 @@ def _write_stdout(message: dict[str, Any]) -> None:
 
 
 def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
+    def truncate(record: dict[str, Any]) -> dict[str, Any]:
+        bounded = dict(record)
+        for key, limit, suffix in (("text", 8000, " for UI"), ("diff_stat", 4000, "")):
+            value = record.get(key)
+            if isinstance(value, str) and len(value) > limit:
+                bounded[key] = value[:limit] + f"\n...[truncated{suffix}]"
+        return bounded
+
     encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(encoded) <= MAX_STRUCTURED_BYTES:
         return data
-    bounded = dict(data)
-    if isinstance(bounded.get("text"), str) and len(bounded["text"]) > 8000:
-        bounded["text"] = bounded["text"][:8000] + "\n...[truncated for UI]"
-    if isinstance(bounded.get("diff_stat"), str) and len(bounded["diff_stat"]) > 4000:
-        bounded["diff_stat"] = bounded["diff_stat"][:4000] + "\n...[truncated]"
+    bounded = truncate(data)
+    if isinstance(data.get("result"), dict):
+        bounded["result"] = truncate(data["result"])
     return bounded
 
 
@@ -378,6 +397,8 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         thread_id = data.get("thread_id") or "pending"
         header = f"[Codex Model: {model} | Reasoning: {effort} | Sandbox: {sandbox} | Thread: {thread_id}]"
 
+    if data.get("status") == "running" or data.get("handoff"):
+        header += f" [job_id={data.get('job_id')} | status={data.get('status')} | next_action={data.get('next_action')}]"
     compact = {k: v for k, v in data.items() if k != "steps"}
     return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
 
@@ -416,9 +437,23 @@ def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     return float(raw)
 
 
-def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _call_tool(
+    client: CodexAppServerClient, name: str, args: dict[str, Any], *,
+    received_at: float | None = None, can_wait: bool = True,
+    progress_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    def wait_budget(requested: float) -> tuple[float, float | None]:
+        if not can_wait:
+            return 0.0, None
+        # MAX_SAFE_WAIT_SEC leaves 30 seconds for handling and returning the response.
+        deadline = received_at + min(requested, MAX_SAFE_WAIT_SEC) if received_at is not None else None
+        return requested, deadline
+
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models()
+    if name in {"codex_ask", "codex_run_task"}:
+        requested = _validate_wait(args["sync_wait_sec"], "sync_wait_sec") if "sync_wait_sec" in args else _resolve_sync_wait(None)
+        sync_wait_sec, deadline = wait_budget(requested)
     if name == "codex_ask":
         return client.ask(
             prompt=_require_str(args, "prompt"),
@@ -427,6 +462,9 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             thread_id=args.get("thread_id"),
             cwd=args.get("cwd"),
             timeout_sec=_optional_timeout(args, 3600),
+            sync_wait_sec=sync_wait_sec,
+            deadline=deadline,
+            progress_hook=progress_hook,
         )
     if name == "codex_run_task":
         return client.run_task(
@@ -437,11 +475,14 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
             timeout_sec=_optional_timeout(args, 3600),
+            sync_wait_sec=sync_wait_sec,
+            deadline=deadline,
+            progress_hook=progress_hook,
         )
     if name == "codex_start_task":
         return client.start_task(
             prompt=_require_str(args, "prompt"),
-            cwd=_require_str(args, "cwd"),
+            cwd=_require_str(args, "cwd") if "cwd" in args else None,
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
@@ -449,7 +490,10 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             timeout_sec=_optional_timeout(args, 7200),
         )
     if name == "codex_task_status":
-        return client.task_status(job_id=_require_str(args, "job_id"))
+        wait_sec, deadline = wait_budget(_validate_wait(args.get("wait_sec", 0.0), "wait_sec"))
+        return client.task_status(
+            job_id=_require_str(args, "job_id"), wait_sec=wait_sec, deadline=deadline, progress_hook=progress_hook,
+        )
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
     if name in {"codex_manage_threads", "codex_app_threads"}:
@@ -475,7 +519,11 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
     raise LookupError(f"Unknown tool: {name}")
 
 
-def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dict[str, Any]:
+def handle_message(
+    client: CodexAppServerClient, message: dict[str, Any], *,
+    received_at: float | None = None, can_wait: bool = True,
+    progress_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     method = message.get("method")
     params = message.get("params") or {}
 
@@ -512,7 +560,7 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
         try:
-            data = _call_tool(client, name, args)
+            data = _call_tool(client, name, args, received_at=received_at, can_wait=can_wait, progress_hook=progress_hook)
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
                 "structuredContent": _bound_structured_content(data),
@@ -523,17 +571,50 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
     raise LookupError(f"Unknown MCP method: {method}")
 
 
-def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> None:
+def _dispatch_request(
+    client: CodexAppServerClient, message: dict[str, Any], *,
+    received_at: float | None = None, can_wait: bool = True, wait_slot: threading.BoundedSemaphore | None = None,
+) -> None:
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    params = message.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    progress_lock = threading.Lock()
+    stopped = False
+    last_sent = float("-inf")
+    progress = 0
+
+    def notify(note: str) -> None:
+        nonlocal last_sent, progress
+        with progress_lock:
+            now = time.monotonic()
+            if stopped or now - last_sent < PROGRESS_INTERVAL_SEC:
+                return
+            last_sent = now
+            progress += 1
+            _write_stdout({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": progress, "message": note},
+            })
+
     try:
-        reply["result"] = handle_message(client, message)
+        hook = notify if isinstance(token, (int, str)) and not isinstance(token, bool) else None
+        reply["result"] = handle_message(client, message, received_at=received_at, can_wait=can_wait, progress_hook=hook)
     except LookupError as exc:
         reply["error"] = {"code": -32601, "message": str(exc)}
     except ValueError as exc:
         reply["error"] = {"code": -32602, "message": str(exc)}
     except Exception as exc:
         reply["error"] = {"code": -32603, "message": f"CodexMCP internal error: {exc}"}
-    _write_stdout(reply)
+    finally:
+        with progress_lock:
+            stopped = True
+        try:
+            _write_stdout(reply)
+        finally:
+            if wait_slot is not None:
+                wait_slot.release()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -543,7 +624,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool, ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-control") as controls:
+    wait_slots = threading.BoundedSemaphore(MAX_CONCURRENT_WAITS)
+    with (
+        ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
+        ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-wait") as wait_pool,
+    ):
         for raw_line in sys.stdin.buffer:
             line = raw_line.strip()
             if not line:
@@ -564,9 +649,27 @@ def main(argv: list[str] | None = None) -> int:
                 continue
 
             if message.get("method") == "tools/call":
-                name = (message.get("params") or {}).get("name")
-                executor = pool if name in {"codex_ask", "codex_run_task"} else controls
-                executor.submit(_dispatch_request, client, message)
+                received_at = time.monotonic()
+                params = message.get("params")
+                name = params.get("name") if isinstance(params, dict) else None
+                args = params.get("arguments") if isinstance(params, dict) else None
+                args = args if isinstance(args, dict) else {}
+                requested = 0.0
+                if name in ("codex_ask", "codex_run_task"):
+                    requested = args.get("sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)
+                elif name == "codex_task_status":
+                    requested = args.get("wait_sec", 0.0)
+                can_block = type(requested) in (int, float) and 0 < requested <= MAX_SAFE_WAIT_SEC
+                if can_block and wait_slots.acquire(blocking=False):
+                    try:
+                        wait_pool.submit(
+                            _dispatch_request, client, message, received_at=received_at, wait_slot=wait_slots,
+                        )
+                    except Exception:
+                        wait_slots.release()
+                        raise
+                else:
+                    control_pool.submit(_dispatch_request, client, message, received_at=received_at, can_wait=False)
             else:
                 _dispatch_request(client, message)
     return 0

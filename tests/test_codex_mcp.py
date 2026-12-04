@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 from io import StringIO
 import os
@@ -261,7 +261,26 @@ class TestAppServerClient(unittest.TestCase):
         self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
         self.client._jobs_path = Path(self.tmp) / "jobs.json"
         self.client._jobs.clear()
+        self.client._finished_jobs.clear()
+        self.client._job_events.clear()
         self.addCleanup(self.client.shutdown)
+        threads = []
+
+        def track_thread(*args, **kwargs):
+            thread = threading.Thread(*args, **kwargs)
+            threads.append(thread)
+            return thread
+
+        def join_threads():
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+        client_threading = mock.Mock(wraps=threading)
+        client_threading.Thread.side_effect = track_thread
+        self.enterContext(mock.patch.object(codex_mcp_client, "threading", client_threading))
+        self.addCleanup(join_threads)
 
     def test_turn_notifications_update_live_steps_and_keep_final_message(self) -> None:
         snapshots = []
@@ -308,6 +327,509 @@ class TestAppServerClient(unittest.TestCase):
         active = store.get_snapshot()["active_calls"][0]
         self.assertEqual([step["label"] for step in active["steps"]], list(map(str, range(2, 14))))
         self.assertEqual(active["progress_note"], "13")
+
+    def test_sync_jobs_preserve_results_errors_and_execution_modes(self) -> None:
+        result = {"status": "completed", "text": "answer"}
+        error = RuntimeError("original turn error")
+        audit_calls = []
+
+        def baseline(cwd):
+            self.assertTrue(self.client._thread_locks["thread"].locked())
+            audit_calls.append(cwd)
+            return {"before": "state"}
+
+        def delta(cwd, before):
+            self.assertTrue(self.client._thread_locks["thread"].locked())
+            self.assertEqual(before, {"before": "state"})
+            audit_calls.append(cwd)
+            return {"diff_stat": "1 file changed"}
+
+        with (
+            mock.patch.dict(os.environ, {"CODEX_DEFAULT_TIMEOUT_SEC": ""}),
+            mock.patch.object(self.client, "_get_ask_cwd", return_value=self.tmp) as ask_cwd,
+            mock.patch.object(self.client, "_execute_turn", return_value=result) as execute,
+            mock.patch.object(codex_mcp_client, "get_git_status_map", side_effect=baseline),
+            mock.patch.object(codex_mcp_client, "compute_git_delta", side_effect=delta),
+        ):
+            self.assertIs(self.client.ask(prompt="read", sync_wait_sec=2), result)
+            ask_cwd.assert_called_once_with()
+            self.assertEqual(execute.call_args.kwargs["cwd"], self.tmp)
+            self.assertEqual(execute.call_args.kwargs["sandbox"], "read-only")
+            self.assertEqual(execute.call_args.kwargs["timeout_sec"], 600.0)
+            self.assertEqual(audit_calls, [])
+
+            self.assertIs(self.client.run_task(prompt="write", cwd=self.tmp, thread_id="thread", sync_wait_sec=2), result)
+            self.assertEqual(result["diff_stat"], "1 file changed")
+            self.assertEqual(execute.call_args.kwargs["sandbox"], "workspace-write")
+            self.assertEqual(execute.call_args.kwargs["timeout_sec"], 900.0)
+            self.assertEqual(audit_calls, [self.tmp, self.tmp])
+
+            execute.side_effect = error
+            for call, kwargs in (
+                (self.client.ask, {}),
+                (self.client.run_task, {"cwd": self.tmp, "thread_id": "thread"}),
+            ):
+                with self.subTest(tool=call.__name__), self.assertRaises(RuntimeError) as raised:
+                    call(prompt="fail", sync_wait_sec=2, **kwargs)
+                self.assertIs(raised.exception, error)
+                response = run_server.handle_message(self.client, {
+                    "method": "tools/call",
+                    "params": {"name": f"codex_{call.__name__}", "arguments": {"prompt": "fail", "sync_wait_sec": 2, **kwargs}},
+                })
+                self.assertTrue(response["isError"])
+                self.assertEqual(response["content"][0]["text"], str(error))
+
+    def test_sync_handoff_then_status_wait_returns_result_and_one_telemetry_record(self) -> None:
+        for tool in ("ask", "run_task"):
+            with self.subTest(tool=tool):
+                result = {"status": "completed", "text": tool}
+                release = threading.Event()
+                waiting = threading.Event()
+                telemetry_written = threading.Event()
+                sync_progress = mock.Mock()
+                status_progress = mock.Mock()
+                finish = self.client.telemetry.finish_call
+
+                def finish_call(**payload):
+                    finish(**payload)
+                    telemetry_written.set()
+
+                def execute(**kwargs):
+                    self.assertTrue(release.wait(3))
+                    kwargs["progress_cb"]("thread", "turn", "model", "low", "inProgress", "finalizing")
+                    return result
+
+                with (
+                    mock.patch.object(self.client, "_execute_turn", side_effect=execute),
+                    mock.patch.object(codex_mcp_client, "get_git_status_map"),
+                    mock.patch.object(codex_mcp_client, "compute_git_delta", return_value={}),
+                    mock.patch.object(self.client, "_try_interrupt") as interrupt,
+                    mock.patch.object(self.client.telemetry, "finish_call", side_effect=finish_call),
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    handoff = getattr(self.client, tool)(
+                        prompt=tool, cwd=self.tmp, sync_wait_sec=0.05, progress_hook=sync_progress,
+                    )
+                    self.assertEqual(handoff["status"], "running")
+                    self.assertIs(handoff["handoff"], True)
+                    job_id = handoff["job_id"]
+                    self.assertEqual(handoff["tool"], f"codex_{tool}")
+                    self.assertIn(job_id, handoff["next_action"])
+                    event = self.client._job_events[job_id]
+                    wait = event.wait
+
+                    def observe_wait(timeout):
+                        waiting.set()
+                        return wait(timeout)
+
+                    with mock.patch.object(event, "wait", side_effect=observe_wait):
+                        future = pool.submit(self.client.task_status, job_id, wait_sec=2.0, progress_hook=status_progress)
+                        try:
+                            self.assertTrue(waiting.wait(1))
+                            self.assertFalse(future.done())
+                        finally:
+                            release.set()
+                        snapshot = future.result(timeout=1)
+                    interrupt.assert_not_called()
+                    self.assertTrue(telemetry_written.wait(1))
+                self.assertEqual(snapshot["status"], "completed")
+                self.assertIs(snapshot["result"], result)
+                self.assertEqual(snapshot["turn_id"], "turn")
+                sync_progress.assert_not_called()
+                status_progress.assert_called_once_with("finalizing")
+                self.assertNotIn(job_id, self.client._job_progress_sinks)
+                records = self.client.telemetry.get_snapshot()["history"]
+                self.assertEqual(
+                    [(record["tool"], record["status"]) for record in records if record["job_id"] == job_id],
+                    [(f"codex_{tool}", "completed")],
+                )
+
+    def test_sync_wait_reads_terminal_state_even_if_event_wait_reports_timeout(self) -> None:
+        release = threading.Event()
+        result = {"status": "completed", "text": "deadline result"}
+        launch = self.client._launch_job
+
+        def launch_at_deadline(**kwargs):
+            job, event, sink = launch(**kwargs)
+            wait = event.wait
+
+            def timeout_at_completion(timeout):
+                self.assertGreaterEqual(timeout, 0)
+                self.assertLessEqual(timeout, 0.05)
+                release.set()
+                self.assertTrue(wait(1))
+                return False
+
+            event.wait = timeout_at_completion
+            return job, event, sink
+
+        def execute(**kwargs):
+            self.assertTrue(release.wait(2))
+            return result
+
+        with (
+            mock.patch.object(self.client, "_execute_turn", side_effect=execute),
+            mock.patch.object(self.client, "_launch_job", side_effect=launch_at_deadline),
+        ):
+            self.assertIs(self.client.ask(prompt="race", cwd=self.tmp, sync_wait_sec=0.05), result)
+
+    def test_status_wait_wakes_on_failure(self) -> None:
+        release = threading.Event()
+        waiting = threading.Event()
+
+        def execute(**kwargs):
+            self.assertTrue(release.wait(3))
+            raise RuntimeError("turn failed")
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=execute), ThreadPoolExecutor(1) as pool:
+            job_id = self.client.ask(prompt="fail", cwd=self.tmp, sync_wait_sec=0)["job_id"]
+            event = self.client._job_events[job_id]
+            wait = event.wait
+
+            def observe_wait(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            with mock.patch.object(event, "wait", side_effect=observe_wait):
+                future = pool.submit(self.client.task_status, job_id, wait_sec=2.0)
+                try:
+                    self.assertTrue(waiting.wait(1))
+                    self.assertFalse(future.done())
+                finally:
+                    release.set()
+                status = future.result(timeout=1)
+        self.assertEqual(status["status"], "failed")
+        self.assertEqual(status["error"], "turn failed")
+        self.assertIsNone(status["result"])
+
+    def test_cancel_queued_job_skips_turn_and_completed_job_skips_interrupt(self) -> None:
+        waiting = threading.Event()
+        worker_exited = threading.Event()
+        real_lock = self.client._thread_turn_lock
+
+        @contextmanager
+        def observe_lock(thread_id):
+            waiting.set()
+            try:
+                with real_lock(thread_id):
+                    yield
+            finally:
+                worker_exited.set()
+
+        with (
+            mock.patch.object(self.client, "_thread_turn_lock", side_effect=observe_lock),
+            mock.patch.object(self.client, "_execute_turn", return_value={"thread_id": "thread", "turn_id": "turn"}) as execute,
+            mock.patch.object(self.client, "_try_interrupt") as interrupt,
+        ):
+            with real_lock("thread"):
+                queued = self.client.ask(prompt="queued", cwd=self.tmp, thread_id="thread", sync_wait_sec=0)
+                self.assertTrue(waiting.wait(1))
+                job_id = queued["job_id"]
+                self.assertEqual(self.client.cancel_task(job_id)["status"], "cancelling")
+                self.assertFalse(self.client._job_events[job_id].is_set())
+                self.assertEqual(self.client.task_status(job_id)["status"], "cancelling")
+            self.assertTrue(worker_exited.wait(1))
+            self.assertEqual(self.client.task_status(job_id, wait_sec=2)["status"], "cancelled")
+            execute.assert_not_called()
+
+            self.client.ask(prompt="finish", cwd=self.tmp, sync_wait_sec=2)
+            completed_id = next(reversed(self.client._jobs))
+            self.assertEqual(self.client.cancel_task(completed_id)["status"], "completed")
+            interrupt.assert_not_called()
+
+    def test_cancel_before_turn_id_interrupts_when_turn_id_is_published(self) -> None:
+        release = threading.Event()
+        reached_turn_start = threading.Event()
+        interrupted = threading.Event()
+
+        def execute(**kwargs):
+            progress = kwargs["progress_cb"]
+            progress("thread", None, None, None, "inProgress", "thread ready")
+            reached_turn_start.set()
+            self.assertTrue(release.wait(2))
+            progress("thread", "turn", None, None, "inProgress", "running")
+            progress("thread", "turn", None, None, "inProgress", "second event")
+            return {"thread_id": "thread", "turn_id": "turn"}
+
+        with (
+            mock.patch.object(self.client, "_execute_turn", side_effect=execute),
+            mock.patch.object(self.client, "_try_interrupt", side_effect=lambda *_: interrupted.set()) as interrupt,
+        ):
+            job_id = self.client.ask(prompt="cancel", cwd=self.tmp, sync_wait_sec=0)["job_id"]
+            try:
+                self.assertTrue(reached_turn_start.wait(1))
+                self.assertEqual(self.client.cancel_task(job_id)["status"], "cancelling")
+                interrupt.assert_not_called()
+            finally:
+                release.set()
+            self.assertTrue(interrupted.wait(1))
+            self.assertEqual(self.client.task_status(job_id, wait_sec=2)["status"], "completed")
+            interrupt.assert_called_once_with("thread", "turn")
+
+    def test_start_task_allows_omitted_cwd_for_read_only(self) -> None:
+        telemetry_written = threading.Event()
+        finish = self.client.telemetry.finish_call
+
+        def finish_call(**payload):
+            finish(**payload)
+            telemetry_written.set()
+
+        with (
+            mock.patch.dict(os.environ, {"CODEX_DEFAULT_TIMEOUT_SEC": ""}),
+            mock.patch.object(self.client, "_get_ask_cwd", return_value=self.tmp) as get_cwd,
+            mock.patch.object(self.client, "_execute_turn", return_value={"text": "done"}) as execute,
+            mock.patch.object(codex_mcp_client, "get_git_status_map"),
+            mock.patch.object(codex_mcp_client, "compute_git_delta", return_value={}),
+            mock.patch.object(self.client.telemetry, "finish_call", side_effect=finish_call),
+        ):
+            response = run_server.handle_message(self.client, {
+                "method": "tools/call", "params": {"name": "codex_start_task", "arguments": {
+                    "prompt": "read", "sandbox": "read-only",
+                }},
+            })
+            started = response["structuredContent"]
+            self.assertEqual(started["cwd"], self.tmp)
+            self.assertEqual(self.client.task_status(started["job_id"], wait_sec=2)["status"], "completed")
+            get_cwd.assert_called_once_with()
+            self.assertEqual(execute.call_args.kwargs["timeout_sec"], 1800.0)
+            self.assertTrue(telemetry_written.wait(1))
+            self.assertEqual(self.client.telemetry.get_snapshot()["history"][0]["tool"], "codex_start_task")
+            with self.assertRaisesRegex(ValueError, "cwd is required when sandbox is 'workspace-write'"):
+                self.client.start_task(prompt="write", sandbox="workspace-write")
+
+    def test_wait_budgets_validate_values_and_read_environment(self) -> None:
+        resolve = codex_mcp_client._resolve_sync_wait
+        with mock.patch.dict(os.environ, {"CODEX_MCP_SYNC_WAIT_SEC": ""}):
+            self.assertEqual(resolve(None), 120.0)
+        with mock.patch.dict(os.environ, {"CODEX_MCP_SYNC_WAIT_SEC": "42.5"}):
+            self.assertEqual(resolve(None), 42.5)
+            self.assertEqual(resolve(0), 0.0)
+            self.assertEqual(resolve(150), 150.0)
+        for value in (True, -1, 151, float("nan"), float("inf"), "2"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    resolve(value)
+                with self.assertRaisesRegex(ValueError, "wait_sec"):
+                    self.client.task_status("unused", wait_sec=value)
+
+    def test_followup_turn_uses_requested_sandbox_on_shared_thread(self) -> None:
+        self.client._threads["shared"] = {"sandbox": "workspaceWrite", "cwd": self.tmp}
+
+        def start_turn(method, params, *, timeout_sec):
+            self.assertEqual(method, "turn/start")
+            events = self.client._thread_queues["shared"]
+            events.put({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "done"}}})
+            events.put({"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}})
+            return {"turn": {"id": "turn"}}
+
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", side_effect=start_turn) as request,
+            mock.patch.object(codex_mcp_client, "get_git_status_map"),
+            mock.patch.object(codex_mcp_client, "compute_git_delta", return_value={}),
+        ):
+            answer = self.client.ask(prompt="read", cwd=self.tmp, thread_id="shared", sync_wait_sec=2)
+            self.assertEqual(answer["sandbox"], "readOnly")
+            self.assertEqual(request.call_args.args[1]["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+            task = self.client.run_task(prompt="write", cwd=self.tmp, thread_id="shared", sync_wait_sec=2)
+            self.assertEqual(task["sandbox"], "workspaceWrite")
+            self.assertEqual(request.call_args.args[1]["sandboxPolicy"]["type"], "workspaceWrite")
+
+    def test_workspace_write_followup_updates_cwd_and_reapplies_policy(self) -> None:
+        new_cwd = Path(self.tmp) / "new"
+        new_cwd.mkdir()
+        self.client._threads["shared"] = {"sandbox": "workspaceWrite", "cwd": self.tmp}
+
+        def start_turn(method, params, *, timeout_sec):
+            self.assertEqual(method, "turn/start")
+            events = self.client._thread_queues["shared"]
+            events.put({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "done"}}})
+            events.put({"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}})
+            return {"turn": {"id": "turn"}}
+
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", side_effect=start_turn) as request,
+            mock.patch.object(codex_mcp_client, "get_git_status_map"),
+            mock.patch.object(codex_mcp_client, "compute_git_delta", return_value={}),
+        ):
+            for _ in range(2):
+                result = self.client.run_task(prompt="write", cwd=str(new_cwd), thread_id="shared", sync_wait_sec=2)
+                self.assertEqual(result["cwd"], str(new_cwd))
+                params = request.call_args.args[1]
+                self.assertEqual(params["cwd"], str(new_cwd))
+                self.assertEqual(params["approvalPolicy"], "never")
+                self.assertEqual(params["sandboxPolicy"], {
+                    "type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
+                    "excludeTmpdirEnvVar": False, "excludeSlashTmp": False,
+                })
+                self.assertEqual(self.client._threads["shared"]["cwd"], str(new_cwd))
+                self.assertEqual(self.client._threads["shared"]["sandbox"], "workspaceWrite")
+
+    def test_cancel_during_initialization_or_resume_does_not_start_turn(self) -> None:
+        for phase in ("ensure_started", "_start_or_resume_thread"):
+            with self.subTest(phase=phase):
+                entered = threading.Event()
+                release = threading.Event()
+                exited = threading.Event()
+                release_lock = self.client._thread_turn_lock
+
+                def pause():
+                    entered.set()
+                    self.assertTrue(release.wait(3))
+
+                @contextmanager
+                def observe_lock(thread_id):
+                    with release_lock(thread_id):
+                        try:
+                            yield
+                        finally:
+                            exited.set()
+
+                def resume(**kwargs):
+                    if phase == "_start_or_resume_thread":
+                        pause()
+                    return "shared", {"sandbox": "readOnly", "cwd": self.tmp}
+
+                with (
+                    mock.patch.object(self.client, "_thread_turn_lock", side_effect=observe_lock),
+                    mock.patch.object(self.client, "ensure_started", side_effect=pause if phase == "ensure_started" else None),
+                    mock.patch.object(self.client, "_start_or_resume_thread", side_effect=resume) as start_thread,
+                    mock.patch.object(self.client, "_request") as request,
+                    mock.patch.object(self.client.telemetry, "finish_call", wraps=self.client.telemetry.finish_call) as finish,
+                ):
+                    job_id = self.client.ask(prompt="cancel", cwd=self.tmp, thread_id="shared", sync_wait_sec=0)["job_id"]
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        self.assertEqual(self.client.cancel_task(job_id)["status"], "cancelling")
+                    finally:
+                        release.set()
+                    self.assertTrue(exited.wait(1))
+                    self.assertEqual(self.client.task_status(job_id, wait_sec=2)["status"], "cancelled")
+                    request.assert_not_called()
+                    self.assertEqual(start_thread.call_count, int(phase == "_start_or_resume_thread"))
+                    finish.assert_called_once()
+                    self.assertEqual(finish.call_args.kwargs["status"], "cancelled")
+
+    def test_telemetry_failure_does_not_delay_terminal_state_or_eviction(self) -> None:
+        turn_release = threading.Event()
+        waiting = threading.Event()
+        flush_entered = threading.Event()
+        flush_release = threading.Event()
+        flush_exited = threading.Event()
+
+        def execute(*, prompt, **kwargs):
+            if prompt == "second":
+                self.assertTrue(turn_release.wait(3))
+            return {"status": "completed", "text": prompt}
+
+        def broken_finish(**payload):
+            if payload["summary_preview"] == "second":
+                flush_entered.set()
+                self.assertTrue(flush_release.wait(3))
+                raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "unpaired surrogate")
+
+        flush = self.client._flush_telemetry_finish
+
+        def observe_flush(payload):
+            flush(payload)
+            if payload["summary_preview"] == "second":
+                flush_exited.set()
+
+        with (
+            mock.patch.object(codex_mcp_client, "MAX_FINISHED_JOBS", 1),
+            mock.patch.object(self.client, "_execute_turn", side_effect=execute),
+            mock.patch.object(self.client, "_flush_telemetry_finish", side_effect=observe_flush),
+            mock.patch.object(self.client.telemetry, "finish_call", side_effect=broken_finish),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            self.client.ask(prompt="first", cwd=self.tmp, sync_wait_sec=2)
+            first_id = next(reversed(self.client._jobs))
+            second_id = self.client.ask(prompt="second", cwd=self.tmp, sync_wait_sec=0)["job_id"]
+            event = self.client._job_events[second_id]
+            wait = event.wait
+
+            def observe_wait(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            with mock.patch.object(event, "wait", side_effect=observe_wait):
+                future = pool.submit(self.client.task_status, second_id, wait_sec=2)
+                try:
+                    self.assertTrue(waiting.wait(1))
+                    turn_release.set()
+                    self.assertTrue(flush_entered.wait(1))
+                    snapshot = future.result(timeout=1)
+                    self.assertEqual(snapshot["status"], "completed")
+                    self.assertEqual(snapshot["result"]["text"], "second")
+                    self.assertTrue(event.is_set())
+                    self.assertEqual(list(self.client._finished_jobs), [second_id])
+                    self.assertNotIn(first_id, self.client._jobs)
+                    self.assertNotIn(first_id, self.client._job_events)
+                    self.assertNotIn(second_id, self.client._job_progress_sinks)
+                finally:
+                    turn_release.set()
+                    flush_release.set()
+                self.assertTrue(flush_exited.wait(1))
+
+    def test_concurrent_default_ask_cwd_is_created_once(self) -> None:
+        creating = threading.Event()
+        release = threading.Event()
+        second_entered = threading.Event()
+
+        def create(**kwargs):
+            creating.set()
+            self.assertTrue(release.wait(3))
+            return self.tmp
+
+        def second():
+            second_entered.set()
+            return self.client._get_ask_cwd()
+
+        with (
+            mock.patch.object(codex_mcp_client.tempfile, "mkdtemp", side_effect=create) as mkdtemp,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            first = pool.submit(self.client._get_ask_cwd)
+            try:
+                self.assertTrue(creating.wait(1))
+                self.assertTrue(self.client._state_lock.locked())
+                other = pool.submit(second)
+                self.assertTrue(second_entered.wait(1))
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=1), self.tmp)
+            self.assertEqual(other.result(timeout=1), self.tmp)
+            mkdtemp.assert_called_once_with(prefix="codex-mcp-ask-")
+            self.client._ask_cwd = None
+
+    def test_terminal_job_retention_uses_completion_order(self) -> None:
+        release = threading.Event()
+
+        def execute(*, prompt, **kwargs):
+            if prompt == "slow":
+                self.assertTrue(release.wait(3))
+            return {"status": "completed", "text": prompt}
+
+        with (
+            mock.patch.object(codex_mcp_client, "MAX_FINISHED_JOBS", 2),
+            mock.patch.object(self.client, "_execute_turn", side_effect=execute),
+        ):
+            slow_id = self.client.ask(prompt="slow", cwd=self.tmp, sync_wait_sec=0)["job_id"]
+            try:
+                for prompt in ("first finished", "second finished"):
+                    self.client.ask(prompt=prompt, cwd=self.tmp, sync_wait_sec=2, progress_hook=mock.Mock())
+                    if prompt == "first finished":
+                        first_id = next(reversed(self.client._jobs))
+                self.assertEqual(self.client.task_status(slow_id)["status"], "running")
+                self.assertIn(first_id, self.client._job_events)
+            finally:
+                release.set()
+            self.assertEqual(self.client.task_status(slow_id, wait_sec=2)["status"], "completed")
+            self.assertEqual(len(self.client._jobs), 2)
+            self.assertNotIn(first_id, self.client._jobs)
+            self.assertNotIn(first_id, self.client._job_events)
+            self.assertEqual(self.client._job_progress_sinks, {})
 
     def test_followup_turns_serialize_and_close_and_reset_release_idle_locks(self) -> None:
         entered = threading.Event()
@@ -502,6 +1024,238 @@ class TestAppServerClient(unittest.TestCase):
 
 
 class TestMcpFramingAndApps(unittest.TestCase):
+    @staticmethod
+    def tool_request(request_id, name, arguments):
+        return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+            "name": name, "arguments": arguments,
+        }}
+
+    def test_nested_result_truncation_preserves_source_and_metadata(self) -> None:
+        result = {"text": "a" * 9000, "diff_stat": "b" * 4001, "thread_id": "thread"}
+        data = {"status": "completed", "result": result}
+        self.assertEqual(run_server._bound_structured_content(data), data)
+        # Multibyte characters put the entire response over the byte threshold.
+        data["other"] = "字" * (run_server.MAX_STRUCTURED_BYTES // 3)
+        bounded = run_server._bound_structured_content(data)
+        self.assertEqual(bounded["result"], {
+            "text": "a" * 8000 + "\n...[truncated for UI]",
+            "diff_stat": "b" * 4000 + "\n...[truncated]",
+            "thread_id": "thread",
+        })
+        self.assertEqual(len(result["text"]), 9000)
+        self.assertEqual(len(result["diff_stat"]), 4001)
+
+    def test_progress_notifications_are_throttled_and_stop_before_response(self) -> None:
+        messages = []
+        saved_hook = None
+
+        def ask(*, progress_hook, **kwargs):
+            nonlocal saved_hook
+            saved_hook = progress_hook
+            progress_hook("first update")
+            progress_hook("throttled update")
+            return {"status": "running", "job_id": "pending", "next_action": "poll pending", "handoff": True}
+
+        def write(message):
+            messages.append(message)
+            if "id" in message:
+                saved_hook("too late")
+
+        request = self.tool_request(7, "codex_ask", {"prompt": "progress"})
+        request["params"]["_meta"] = {"progressToken": 0}
+        client = mock.Mock()
+        client.ask.side_effect = ask
+        with (
+            mock.patch.object(run_server, "_write_stdout", side_effect=write),
+            mock.patch.object(run_server.time, "monotonic", side_effect=[10, 10.1, 12]),
+        ):
+            run_server._dispatch_request(client, request)
+
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0], {
+            "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {"progressToken": 0, "progress": 1, "message": "first update"},
+        })
+        self.assertEqual(messages[1]["id"], 7)
+        header, compact = messages[1]["result"]["content"][0]["text"].splitlines()
+        for value in ("job_id=pending", "status=running", "next_action=poll pending"):
+            self.assertIn(value, header)
+        self.assertEqual(json.loads(compact)["next_action"], "poll pending")
+
+    def test_request_deadline_includes_queue_and_job_launch_time(self) -> None:
+        client = mock.Mock()
+        client.ask.return_value = client.task_status.return_value = {"status": "completed"}
+        ask = self.tool_request(1, "codex_ask", {"prompt": "queued", "sync_wait_sec": 150})
+        status = self.tool_request(2, "codex_task_status", {"job_id": "queued", "wait_sec": 2})
+        run_server.handle_message(client, ask, received_at=91)
+        run_server.handle_message(client, status, received_at=91)
+        self.assertEqual(client.ask.call_args.kwargs["deadline"], 241.0)
+        self.assertEqual(client.task_status.call_args.kwargs["deadline"], 93.0)
+
+        real_client = codex_mcp_client.CodexAppServerClient()
+        self.addCleanup(real_client.shutdown)
+        event = mock.Mock()
+        result = {"status": "completed"}
+        clock = mock.Mock()
+        clock.monotonic.return_value = 100
+
+        def launch(**kwargs):
+            clock.monotonic.return_value = 105
+            return {"job_id": "queued", "status": "completed", "result": result}, event, object()
+
+        with (
+            mock.patch.object(real_client, "_get_ask_cwd", return_value=str(MCP_DIR)),
+            mock.patch.object(real_client, "_launch_job", side_effect=launch),
+            mock.patch.object(codex_mcp_client, "time", clock),
+        ):
+            response = run_server.handle_message(real_client, ask, received_at=91)
+            self.assertEqual(response["structuredContent"], result)
+            event.wait.assert_called_once_with(timeout=136.0)
+
+    def test_explicit_null_wait_fields_are_tool_errors(self) -> None:
+        client = mock.Mock()
+        for name, args, key in (
+            ("codex_ask", {"prompt": "read"}, "sync_wait_sec"),
+            ("codex_run_task", {"prompt": "write", "cwd": str(MCP_DIR)}, "sync_wait_sec"),
+            ("codex_task_status", {"job_id": "job"}, "wait_sec"),
+        ):
+            with self.subTest(tool=name):
+                args[key] = json.loads("null")
+                with self.assertRaisesRegex(ValueError, key):
+                    run_server._call_tool(client, name, args, can_wait=False)
+                result = run_server.handle_message(client, self.tool_request(1, name, args))
+                self.assertTrue(result["isError"])
+                self.assertIn(key, result["content"][0]["text"])
+        self.assertEqual(client.mock_calls, [])
+
+    def test_saturated_wait_slots_degrade_and_leave_control_requests_responsive(self) -> None:
+        release = threading.Event()
+        entered = [threading.Event() for _ in range(run_server.MAX_CONCURRENT_WAITS)]
+        extra_threads_entered = [threading.Event() for _ in range(8 - len(entered))]
+        slot_released = threading.Event()
+        fast_ids = ("cancel", "poll", "default-poll", "overflow-ask", "overflow-status", "zero-ask", "zero-run", "start")
+        replies_ready = {request_id: threading.Event() for request_id in fast_ids}
+        replies = {}
+        client = mock.Mock()
+
+        def task_status(*, job_id, wait_sec, **kwargs):
+            if job_id == "restored":
+                self.assertGreater(wait_sec, 0.0)
+                self.assertTrue(threading.current_thread().name.startswith("mcp-wait"))
+            elif job_id.isdecimal():
+                if wait_sec <= 0:
+                    raise AssertionError("Expected a reserved wait slot")
+                entered[int(job_id)].set()
+                if not release.wait(5):
+                    raise AssertionError("Test did not release waiting calls")
+            else:
+                self.assertEqual(wait_sec, 0.0)
+                self.assertTrue(threading.current_thread().name.startswith("mcp-ctrl"))
+            return {"job_id": job_id, "status": "running", "next_action": "poll"}
+
+        def ask(*, sync_wait_sec, **kwargs):
+            self.assertEqual(sync_wait_sec, 0.0)
+            self.assertTrue(threading.current_thread().name.startswith("mcp-ctrl"))
+            return {"job_id": "new", "status": "running", "handoff": True, "next_action": "poll"}
+
+        def cancel_task(*, job_id):
+            self.assertTrue(threading.current_thread().name.startswith("mcp-ctrl"))
+            return {"job_id": job_id, "status": "cancelled"}
+
+        def start_task(**kwargs):
+            self.assertTrue(threading.current_thread().name.startswith("mcp-ctrl"))
+            return {"job_id": "started", "status": "running"}
+
+        def block_worker(event):
+            event.set()
+            return release.wait(5)
+
+        dispatch = run_server._dispatch_request
+
+        def dispatch_and_observe_release(client, message, **kwargs):
+            dispatch(client, message, **kwargs)
+            if message["id"] == 0:
+                slot_released.set()
+
+        def make_pool(*, max_workers, thread_name_prefix):
+            pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+            if thread_name_prefix == "mcp-wait":
+                for event in extra_threads_entered:
+                    pool.submit(block_worker, event)
+            return pool
+
+        def write(reply):
+            replies[reply["id"]] = reply
+            if reply["id"] in replies_ready:
+                replies_ready[reply["id"]].set()
+
+        def input_lines():
+            requests = (
+                ("cancel", "codex_cancel_task", {"job_id": "existing"}),
+                ("poll", "codex_task_status", {"job_id": "existing", "wait_sec": 0}),
+                ("default-poll", "codex_task_status", {"job_id": "existing"}),
+                ("overflow-ask", "codex_ask", {"prompt": "next", "sync_wait_sec": 120}),
+                ("overflow-status", "codex_task_status", {"job_id": "overflow", "wait_sec": 120}),
+                ("zero-ask", "codex_ask", {"prompt": "next", "sync_wait_sec": 0}),
+                ("zero-run", "codex_run_task", {"prompt": "next", "cwd": str(MCP_DIR), "sync_wait_sec": 0}),
+                ("start", "codex_start_task", {"prompt": "next", "sandbox": "read-only"}),
+            )
+            try:
+                for index in range(len(entered)):
+                    yield json.dumps(self.tool_request(index, "codex_task_status", {
+                        "job_id": str(index), "wait_sec": 120,
+                    })).encode()
+                for event in entered + extra_threads_entered:
+                    self.assertTrue(event.wait(2))
+                for request in requests:
+                    yield json.dumps(self.tool_request(*request)).encode()
+                for event in replies_ready.values():
+                    self.assertTrue(event.wait(2))
+                self.assertEqual(set(replies), set(fast_ids))
+            finally:
+                release.set()
+            self.assertTrue(slot_released.wait(2))
+            yield json.dumps(self.tool_request("restored", "codex_task_status", {
+                "job_id": "restored", "wait_sec": 120,
+            })).encode()
+
+        client.task_status.side_effect = task_status
+        client.ask.side_effect = ask
+        client.run_task.side_effect = ask
+        client.start_task.side_effect = start_task
+        client.cancel_task.side_effect = cancel_task
+        with (
+            mock.patch.object(sys, "stdin", mock.Mock(buffer=input_lines())),
+            mock.patch.object(run_server, "CodexAppServerClient", return_value=client),
+            mock.patch.object(run_server, "_write_stdout", side_effect=write),
+            mock.patch.object(run_server, "ThreadPoolExecutor", side_effect=make_pool),
+            mock.patch.object(run_server, "_dispatch_request", side_effect=dispatch_and_observe_release),
+        ):
+            self.assertEqual(run_server.main([]), 0)
+        fast_results = {request_id: replies[request_id]["result"]["structuredContent"] for request_id in fast_ids}
+        self.assertEqual(fast_results["cancel"]["status"], "cancelled")
+        self.assertEqual(fast_results["poll"]["status"], "running")
+        self.assertTrue(fast_results["overflow-ask"]["handoff"])
+        self.assertEqual(fast_results["overflow-status"]["status"], "running")
+        self.assertEqual(fast_results["start"]["job_id"], "started")
+        self.assertEqual(replies["restored"]["result"]["structuredContent"]["job_id"], "restored")
+
+    def test_wait_slot_is_released_if_pool_submission_fails(self) -> None:
+        request = self.tool_request(1, "codex_task_status", {"job_id": "job", "wait_sec": 120})
+        slots = threading.BoundedSemaphore(1)
+        wait_pool = mock.MagicMock()
+        wait_pool.__enter__.return_value = wait_pool
+        wait_pool.submit.side_effect = RuntimeError("submission rejected")
+        with (
+            mock.patch.object(sys, "stdin", mock.Mock(buffer=[json.dumps(request).encode()])),
+            mock.patch.object(run_server, "CodexAppServerClient"),
+            mock.patch.object(run_server, "ThreadPoolExecutor", side_effect=[mock.MagicMock(), wait_pool]),
+            mock.patch.object(run_server.threading, "BoundedSemaphore", return_value=slots),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "submission rejected"):
+                run_server.main([])
+        self.assertTrue(slots.acquire(blocking=False))
+
     def test_initialize_tools_and_resources(self) -> None:
         dummy_client = mock.MagicMock()
         init_res = run_server.handle_message(

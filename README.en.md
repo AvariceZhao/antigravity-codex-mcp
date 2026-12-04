@@ -98,7 +98,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ## Task and data boundaries
 
-Write tasks serialize by canonical Git root within one server process. Thread reuse requires matching cwd and sandbox. Other processes must coordinate their own writes.
+Write tasks serialize by canonical Git root within one server process. Reused threads explicitly apply the requested cwd, sandboxPolicy and approval policy at turn/start. Other processes must coordinate their own writes.
 
 Up to 16 unfinished async tasks are accepted; about 200 finished records are retained in `codex-mcp-jobs.json` beside telemetry. After restart, unfinished tasks become `interrupted` with unknown execution outcome and are never automatically retried. Cancellation remains `cancelling` until execution stops; a task that finishes first remains `completed`.
 

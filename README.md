@@ -183,6 +183,8 @@ python run_server.py --doctor
 | `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
 | `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
 
+`codex_ask` 和 `codex_run_task` 的 `sync_wait_sec` 默认是 120 秒，上限 150 秒。设为 `0` 可立即获取结果或后台交接。达到同步等待期限时，服务会在 180 秒 MCP 超时前返回 `status="running"` 和 `job_id`，Codex 继续在后台运行。使用 `codex_task_status(job_id=..., wait_sec=120)` 长轮询直到任务进入终态。省略 `wait_sec` 或设为 `0` 时立即返回当前状态。
+
 ---
 
 ## 环境变量说明
@@ -193,6 +195,7 @@ python run_server.py --doctor
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
+| `CODEX_MCP_SYNC_WAIT_SEC` | `120` | 未传 `sync_wait_sec` 时的同步等待秒数，范围 0–150 |
 
 ---
 
@@ -210,7 +213,7 @@ cd ui && npm install && npm run build
 
 ## 任务与数据边界
 
-写任务按规范化后的 Git 根目录在当前 MCP 服务进程内串行；其他进程或编辑器的写入仍需自行协调。复用线程必须保持 cwd 和 sandbox 一致，否则请创建新线程。
+写任务按规范化后的 Git 根目录在当前 MCP 服务进程内串行；其他进程或编辑器的写入仍需自行协调。复用线程时会在 turn/start 中显式应用本次请求的 cwd、sandboxPolicy 和禁止审批策略，防止继承旧线程的权限与目录。
 
 异步任务最多接收 16 个未完成任务，保留最近约 200 条完成记录；状态持久化在遥测目录旁的 `codex-mcp-jobs.json`。服务重启后未完成任务显示 `interrupted`，不自动重试；先检查工作区。取消先进入 `cancelling`，收到中断结果后才显示 `cancelled`；如果任务抢先完成则显示 `completed`。
 
