@@ -55,6 +55,10 @@ def _git_root(cwd: str) -> str | None:
     return probe.stdout.rstrip("\n") if probe and probe.returncode == 0 else None
 
 
+class GitSnapshot(dict):
+    head: str | None = None
+
+
 def get_git_status_map(cwd: str) -> _GitStatusMap | None:
     """Snapshot repo-relative dirty paths with their status and file fingerprint."""
     root = _git_root(cwd)
@@ -64,7 +68,9 @@ def get_git_status_map(cwd: str) -> _GitStatusMap | None:
     if status_proc is None or status_proc.returncode != 0:
         return None
 
-    result: _GitStatusMap = {}
+    result = GitSnapshot()
+    head = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+    result.head = head.stdout.strip() if head and head.returncode == 0 else None
     entries = iter(status_proc.stdout.split("\0"))
     for line in entries:
         if len(line) < 4:
@@ -100,12 +106,27 @@ def compute_git_delta(
         if path not in after_map:
             changed_files.append({"path": path, "status": "reverted_or_committed"})
 
+    head_before = getattr(before_map, "head", None)
+    if isinstance(before_map, GitSnapshot) and head_before is None:
+        empty = _run_git(cwd, ["hash-object", "-t", "tree", "--stdin"])
+        head_before = empty.stdout.strip() if empty and empty.returncode == 0 else None
+    head_after = getattr(after_map, "head", None)
+    known_paths = {item["path"] for item in changed_files}
+    if head_before and head_after and head_before != head_after:
+        committed = _run_git(cwd, ["diff", "--name-only", "-z", head_before, head_after])
+        if committed and committed.returncode == 0:
+            for path in committed.stdout.split("\0"):
+                if path and path not in known_paths:
+                    changed_files.append({"path": path, "status": "committed"})
     changed_paths = [item["path"] for item in changed_files if item["status"] != "??"]
     root = _git_root(cwd) if changed_paths else None
-    diff_proc = _run_git(root, ["--literal-pathspecs", "diff", "--stat", "--", *changed_paths]) if root else None
+    diff_proc = _run_git(root, ["--literal-pathspecs", "diff", "--stat", *([head_before] if head_before else ["--cached"]), "--", *changed_paths]) if root else None
     diff_stat = diff_proc.stdout.strip() if diff_proc and diff_proc.returncode == 0 else ""
 
     return {
+        "head_before": head_before,
+        "head_after": head_after,
+        "audit_scope": "Endpoint comparison; diff_stat excludes untracked content and may include pre-existing edits on changed paths.",
         "is_git_repo": True,
         "changed_files": changed_files,
         "diff_stat": diff_stat,

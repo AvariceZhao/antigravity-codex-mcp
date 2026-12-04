@@ -41,6 +41,8 @@ class TelemetryStore:
         self.path = path or (
             Path(env_path) if env_path else (Path.home() / ".gemini" / "config" / "codex-mcp-telemetry.jsonl")
         )
+        self.enabled = os.environ.get("CODEX_TELEMETRY", "1").lower() not in {"0", "false", "no"}
+        self.include_content = os.environ.get("CODEX_TELEMETRY_CONTENT", "1").lower() not in {"0", "false", "no"}
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
         self._cached_sig: tuple[int, int] | None = None
@@ -72,7 +74,7 @@ class TelemetryStore:
             "sandbox": sandbox,
             "cwd": cwd,
             "thread_id": thread_id,
-            "prompt_preview": (prompt or "")[:240],
+            "prompt_preview": (prompt or "")[:240] if self.include_content else "",
             "progress_note": "initializing",
             "steps": [],
         }
@@ -85,11 +87,15 @@ class TelemetryStore:
             entry = self._active.get(call_id)
             if not entry:
                 return
+            if not self.include_content:
+                fields.pop("progress_note", None)
             for k, v in fields.items():
                 if v is not None:
                     entry[k] = v
 
     def record_step(self, call_id: str, kind: str, label: str) -> None:
+        if not self.include_content:
+            label = kind
         with self._lock:
             entry = self._active.get(call_id)
             if entry is None:
@@ -136,7 +142,7 @@ class TelemetryStore:
                 "duration_ms": int(duration_ms),
                 "token_usage": token_usage,
                 "prompt_preview": active.get("prompt_preview") or "",
-                "summary_preview": (summary_preview or "")[:600],
+                "summary_preview": (summary_preview or "")[:600] if self.include_content else "",
                 "steps": [dict(step) for step in (active.get("steps") or [])[-8:]],
                 "changed_files": list(changed_files or []),
                 "diff_stat": (diff_stat or "")[:1500],
@@ -150,6 +156,8 @@ class TelemetryStore:
         self._cached_records = []
 
     def _append_record_locked(self, record: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:

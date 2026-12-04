@@ -543,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool:
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool, ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-control") as controls:
         for raw_line in sys.stdin.buffer:
             line = raw_line.strip()
             if not line:
@@ -564,7 +564,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
 
             if message.get("method") == "tools/call":
-                pool.submit(_dispatch_request, client, message)
+                name = (message.get("params") or {}).get("name")
+                executor = pool if name in {"codex_ask", "codex_run_task"} else controls
+                executor.submit(_dispatch_request, client, message)
             else:
                 _dispatch_request(client, message)
     return 0

@@ -25,7 +25,7 @@
 - **Direct Official Binary**: Spawns your locally installed official OpenAI Codex executable (`codex app-server --stdio`), the exact same JSON-RPC protocol used by the official Codex desktop app and IDE extensions.
 - **Zero Credential Access**: Never reads, extracts, or transmits cookies, session tokens, or API keys from `~/.codex`.
 - **Zero External Proxy / Zero Outbound HTTP**: This MCP server makes **zero** network requests of its own. All traffic goes directly from your local official OpenAI Codex binary to OpenAI's official servers—identical to running `codex` yourself in a terminal.
-- **No Unofficial Account Ban Risk**: Because every call goes through OpenAI's official client and respects official subscription or API quotas, there is **no ban or risk-control exposure caused by unofficial reverse-engineered clients**.
+- **Official client access**: Calls use the official client. Account restrictions remain subject to official policies, quotas, and actual usage; this project cannot guarantee exemption.
 
 | Security Dimension | `antigravity-codex-mcp` (This Project) | Unofficial Reverse Proxies / Cookie Wrappers |
 | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 | **Credential Handling** | Never touches tokens or cookies (managed by official CLI) | Extracts & forwards ChatGPT cookies / OAuth tokens |
 | **Network Path** | Local official `codex` binary → OpenAI directly | Routed through third-party proxies / shared pools |
 | **Telemetry Storage** | Local JSONL file only (`~/.gemini/config/`), zero upload | Often logged on remote relay servers |
-| **Account Safety** | **Safe · Official OpenAI client behavior** | High risk of fraud detection or account suspension |
+| **Account Safety** | Official client; no guarantee against account restrictions | High risk of fraud detection or account suspension |
 
 ---
 
@@ -95,3 +95,13 @@ cd ui && npm install && npm run build
 ```
 
 See [CHANGELOG.md](./CHANGELOG.md) for release history.
+
+## Task and data boundaries
+
+Write tasks serialize by canonical Git root within one server process. Thread reuse requires matching cwd and sandbox. Other processes must coordinate their own writes.
+
+Up to 16 unfinished async tasks are accepted; about 200 finished records are retained in `codex-mcp-jobs.json` beside telemetry. After restart, unfinished tasks become `interrupted` with unknown execution outcome and are never automatically retried. Cancellation remains `cancelling` until execution stops; a task that finishes first remains `completed`.
+
+Telemetry contains prompt/answer previews, steps and paths. Set `CODEX_TELEMETRY=0` to disable history writes or `CODEX_TELEMETRY_CONTENT=0` to omit prompt/answer/step content. Existing records are not deleted. Async job results are stored separately and are not removed by these switches.
+
+Git audit compares endpoint state and HEAD, including committed paths. It is not a complete operation log; diff_stat excludes untracked content and may include pre-existing changes on affected paths.

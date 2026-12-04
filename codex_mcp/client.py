@@ -23,7 +23,7 @@ import uuid
 
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
-from codex_mcp.git_audit import compute_git_delta, get_git_status_map
+from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -55,6 +55,10 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
+class TaskCancelled(RuntimeError):
+    """A queued task was cancelled or its interrupted turn has stopped."""
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -80,6 +84,8 @@ class CodexAppServerClient:
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._job_slots = threading.BoundedSemaphore(16)
+        self._workspace_locks: dict[str, tuple[threading.Lock, int]] = {}
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
@@ -88,7 +94,31 @@ class CodexAppServerClient:
         self.telemetry = TelemetryStore()
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
+        self._jobs_path = self.telemetry.path.parent / "codex-mcp-jobs.json"
+        self._restore_jobs()
         atexit.register(self.shutdown)
+
+    def _restore_jobs(self) -> None:
+        try:
+            records = json.loads(self._jobs_path.read_text(encoding="utf-8"))
+            for job in records[-200:]:
+                if job["status"] in {"queued", "running", "cancelling"}:
+                    job["status"] = "interrupted"
+                    job["error"] = "Service restarted; execution outcome is unknown. Inspect the workspace before retrying."
+                job["started_at"] = time.monotonic()
+                job["finished_at"] = job["started_at"]
+                self._jobs[job["job_id"]] = job
+        except (OSError, ValueError, TypeError, KeyError):
+            self._jobs.clear()
+
+    def _save_jobs_locked(self) -> None:
+        try:
+            self._jobs_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._jobs_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(list(self._jobs.values())[-200:], ensure_ascii=False), encoding="utf-8")
+            temporary.replace(self._jobs_path)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot persist task records: {exc}") from exc
 
     @property
     def codex_exe(self) -> str:
@@ -443,6 +473,33 @@ class CodexAppServerClient:
         for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
             del self._thread_locks[thread_id]
 
+    @contextmanager
+    def _workspace_lock(self, cwd: str, enabled: bool) -> Iterator[None]:
+        if not enabled:
+            yield
+            return
+        key = os.path.normcase(os.path.realpath(_git_root(cwd) or cwd))
+        with self._state_lock:
+            lock, users = self._workspace_locks.get(key, (threading.Lock(), 0))
+            self._workspace_locks[key] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._state_lock:
+                _, users = self._workspace_locks[key]
+                if users == 1:
+                    del self._workspace_locks[key]
+                else:
+                    self._workspace_locks[key] = (lock, users - 1)
+
+    @staticmethod
+    def _validate_thread_context(meta: dict[str, Any], cwd: str, sandbox: str) -> None:
+        if (meta.get("sandbox") != sandbox or
+                os.path.normcase(os.path.realpath(meta.get("cwd") or "")) !=
+                os.path.normcase(os.path.realpath(cwd))):
+            raise ValueError("Thread cwd or sandbox differs from the request; start a new thread.")
+
     def _start_or_resume_thread(
         self,
         *,
@@ -456,6 +513,7 @@ class CodexAppServerClient:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
             if tracked is not None:
+                self._validate_thread_context(tracked, cwd, sandbox)
                 return thread_id, dict(tracked)
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
@@ -470,6 +528,7 @@ class CodexAppServerClient:
                     "last_used": time.time(),
                     "turn_count": 0,
                 }
+                self._validate_thread_context(meta, cwd, sandbox)
                 with self._state_lock:
                     self._threads[thread_id] = meta
                 return thread_id, dict(meta)
@@ -654,6 +713,8 @@ class CodexAppServerClient:
                     if turn_id and turn.get("id") and turn.get("id") != turn_id:
                         continue
                     status = turn.get("status")
+                    if status == "interrupted":
+                        raise TaskCancelled("Codex turn was interrupted.")
                     if status != "completed":
                         err = turn.get("error") or status
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
@@ -799,7 +860,11 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            with self._workspace_lock(cwd, sandbox == "workspace-write"), self._thread_turn_lock(thread_id):
+                if _job_id:
+                    with self._state_lock:
+                        if self._jobs[_job_id]["status"] in {"cancelling", "cancelled"}:
+                            raise TaskCancelled("Task cancelled before execution.")
                 before_map = get_git_status_map(cwd)
                 result = self._execute_turn(
                     prompt=prompt,
@@ -831,7 +896,7 @@ class CodexAppServerClient:
         except Exception as exc:
             self.telemetry.finish_call(
                 call_id,
-                status="failed",
+                status="cancelled" if isinstance(exc, TaskCancelled) else "failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
             )
@@ -854,6 +919,8 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
 
+        if not self._job_slots.acquire(blocking=False):
+            raise RuntimeError("Task capacity reached (16); wait for a task to finish.")
         defaults = read_codex_defaults()
         expected_model = model or defaults.get("default_model")
         expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
@@ -861,7 +928,7 @@ class CodexAppServerClient:
 
         job: dict[str, Any] = {
             "job_id": job_id,
-            "status": "running",
+            "status": "queued",
             "cwd": cwd,
             "sandbox": sandbox,
             "model": expected_model,
@@ -875,13 +942,30 @@ class CodexAppServerClient:
             "error": None,
         }
         with self._state_lock:
+            terminal = [key for key, value in self._jobs.items()
+                        if value["status"] in {"completed", "failed", "cancelled", "interrupted"}]
+            for key in terminal[:-199]:
+                del self._jobs[key]
             self._jobs[job_id] = job
+            try:
+                self._save_jobs_locked()
+            except RuntimeError:
+                del self._jobs[job_id]
+                self._job_slots.release()
+                raise
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
             with self._state_lock:
                 j = self._jobs.get(job_id)
                 if not j:
                     return
+                if j["status"] in {"cancelling", "cancelled"}:
+                    if turn_id is None:
+                        raise TaskCancelled("Task cancelled before turn start.")
+                    cancel = True
+                else:
+                    cancel = False
+                    j["status"] = "running"
                 j["thread_id"] = tid
                 if turn_id:
                     j["turn_id"] = turn_id
@@ -891,6 +975,12 @@ class CodexAppServerClient:
                     j["reasoning_effort"] = e
                 if note:
                     j["progress_note"] = note
+            if cancel and turn_id:
+                try:
+                    self._request("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout_sec=5.0)
+                except RuntimeError as exc:
+                    with self._state_lock:
+                        j["error"] = f"Cancellation not confirmed: {exc}"
 
         def _on_milestone(kind: str, label: str) -> None:
             with self._state_lock:
@@ -920,7 +1010,7 @@ class CodexAppServerClient:
                 )
                 with self._state_lock:
                     j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
+                    if j:
                         j["status"] = "completed"
                         j["model"] = res.get("model")
                         j["reasoning_effort"] = res.get("reasoning_effort")
@@ -930,14 +1020,30 @@ class CodexAppServerClient:
             except Exception as exc:
                 with self._state_lock:
                     j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "failed"
+                    if j:
+                        j["status"] = "cancelled" if isinstance(exc, TaskCancelled) else "failed"
                         j["error"] = str(exc)
+            finally:
+                with self._state_lock:
+                    if job_id in self._jobs:
+                        self._jobs[job_id]["finished_at"] = time.monotonic()
+                    try:
+                        self._save_jobs_locked()
+                    except RuntimeError as exc:
+                        self._jobs[job_id]["error"] = str(exc)
+                self._job_slots.release()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            with self._state_lock:
+                self._jobs[job_id]["status"] = "failed"
+                self._save_jobs_locked()
+            self._job_slots.release()
+            raise
         return {
             "job_id": job_id,
-            "status": "running",
+            "status": "queued",
             "model": expected_model,
             "reasoning_effort": expected_effort,
             "sandbox": sandbox,
@@ -954,7 +1060,7 @@ class CodexAppServerClient:
                 raise ValueError(f"Unknown job_id: {job_id}")
             snapshot = dict(job)
             snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
-        snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
+        snapshot["elapsed_ms"] = int((snapshot.pop("finished_at", time.monotonic()) - snapshot.pop("started_at")) * 1000)
         return snapshot
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
@@ -964,10 +1070,16 @@ class CodexAppServerClient:
                 raise ValueError(f"Unknown job_id: {job_id}")
             tid = job.get("thread_id")
             turn_id = job.get("turn_id")
-            if job["status"] == "running":
-                job["status"] = "cancelled"
+            if job["status"] in {"queued", "running", "cancelling"}:
+                job["status"] = "cancelling"
+            else:
+                tid = turn_id = None
         if tid and turn_id:
-            self._try_interrupt(tid, turn_id)
+            try:
+                self._request("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout_sec=5.0)
+            except RuntimeError as exc:
+                with self._state_lock:
+                    job["error"] = f"Cancellation not confirmed: {exc}"
         return self.task_status(job_id)
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
