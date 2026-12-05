@@ -72,7 +72,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Ask local Official Codex or an enabled third-party/relay model (via `<provider_id>/<model_id>`, "
             "such as `deepseek/deepseek-reasoner` or `deepseek/deepseek-chat`) a read-only question, "
-            "architectural second opinion, root-cause diagnosis, or code review. Always returns the exact model "
+            "architectural second opinion, root-cause diagnosis, or code review (when `cwd` is provided, "
+            "third-party models also get read-only workspace inspection tools). Always returns the exact model "
             "and reasoning effort used, plus thread_id for follow-up turns." + SYNC_HANDOFF_DESCRIPTION
         ),
         "inputSchema": {
@@ -103,8 +104,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_run_task",
         "description": (
-            "Delegate a coding task to local Codex sequentially in the given workspace cwd "
-            "(defaults to sandbox='workspace-write'). Returns the exact Codex model and "
+            "Delegate a coding task to local Official Codex or an enabled third-party/relay model "
+            "(via `<provider_id>/<model_id>`, using built-in workspace file/command tools) sequentially in the given "
+            "workspace cwd (defaults to sandbox='workspace-write'). Returns the exact model and "
             "reasoning effort used, thread_id, summary text, changed_files, and diff_stat." + SYNC_HANDOFF_DESCRIPTION
         ),
         "inputSchema": {
@@ -112,7 +114,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
-                "model": {"type": "string", "description": "Optional Codex model id."},
+                "model": {"type": "string", "description": "Optional Official Codex model id or namespaced third-party model (e.g. gpt-6.2-sol, deepseek/deepseek-chat)."},
                 "reasoning_effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -140,7 +142,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_start_task",
         "description": (
-            "Start a long-running local Codex coding task asynchronously in the background. "
+            "Start a long-running local Official Codex or third-party/relay coding task asynchronously in the background. "
             "Returns job_id immediately so progress can be polled via codex_task_status."
         ),
         "inputSchema": {

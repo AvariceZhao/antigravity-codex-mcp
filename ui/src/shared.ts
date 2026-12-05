@@ -94,6 +94,7 @@ export interface TelemetryRecord {
   duration_ms: number;
   elapsed_ms?: number;
   token_usage?: TokenUsage | null;
+  tool_calls_count?: number;
   prompt_preview: string;
   summary_preview: string;
   progress_note?: string;
@@ -177,6 +178,8 @@ export interface ProviderItem {
   models: string[];
   headers: Record<string, string>;
   insecure_skip_verify?: boolean;
+  tool_mode?: "auto" | "write_no_cmd" | "read_only" | "disabled";
+  max_tool_rounds?: number;
   last_latency_ms?: number | null;
   last_check?: string | null;
   updated_at?: string | null;

@@ -50,6 +50,26 @@ SETTING_DEFINITIONS: list[dict[str, Any]] = [
         "desc_zh": "避免自动任务写入 Codex 桌面端「最近」会话历史，保持侧栏干净（环境变量 CODEX_PERSIST_THREADS 可覆盖）。",
         "desc_en": "Keep MCP calls out of Codex Desktop's Recent history list (CODEX_PERSIST_THREADS overrides).",
     },
+    {
+        "key": "allow_external_workspace_write",
+        "type": "bool",
+        "default": True,
+        "group": "providers",
+        "label_zh": "允许第三方/中转站模型修改工作区代码",
+        "label_en": "Allow Third-Party Workspace Write",
+        "desc_zh": "开启后，支持 OpenAI 工具调用的 DeepSeek/中转模型可通过 codex_run_task / codex_start_task 修改代码；关闭则强制全量中转站仅只读。",
+        "desc_en": "Allow enabled third-party/relay models supporting tool calling to edit files via codex_run_task / codex_start_task.",
+    },
+    {
+        "key": "allow_external_run_command",
+        "type": "bool",
+        "default": True,
+        "group": "providers",
+        "label_zh": "允许第三方/中转站模型执行终端命令",
+        "label_en": "Allow Third-Party Shell Commands",
+        "desc_zh": "关闭后，第三方模型仍可读写与编辑文件，但禁止调用 run_command 执行本机命令。",
+        "desc_en": "When disabled, third-party models can still read/edit files but run_command shell execution is blocked.",
+    },
 ]
 
 _KNOWN_DEFS: dict[str, dict[str, Any]] = {item["key"]: item for item in SETTING_DEFINITIONS}

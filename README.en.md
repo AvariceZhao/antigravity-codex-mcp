@@ -58,12 +58,12 @@ Reads live subscription rate limits directly from OpenAI's official local `codex
 ### Global Dashboard — Dark Theme
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
-### Third-Party / Relay Providers & DeepSeek Support (v3.0)
+### Third-Party / Relay Providers & DeepSeek Support (v3.0–v3.2)
 
-Run **DeepSeek Official** (`https://api.deepseek.com`, `deepseek-reasoner` & `deepseek-chat`) or any OpenAI-compatible relay alongside Official Codex in strict isolation without modifying `~/.codex/config.toml`:
-- **Zero-Dependency SSE Engine (`codex_mcp/providers.py`)**: Streams `/v1/chat/completions`, captures DeepSeek `reasoning_content` + `usage` tokens, supports multi-turn `ext-*` `thread_id` follow-ups, and renews idle timeouts on active chunks.
-- **Key Isolation & Masking**: Stored locally in `~/.gemini/config/codex-mcp-providers.json` (supporting raw keys or `env:VAR_NAME`), managed exclusively via the app-only `codex_app_providers` tool so main LLMs never see raw secrets.
-- **Autonomous Routing & Session Hygiene**: Enabled provider models appear in `codex_list_models` under `<provider_id>/<model_id>` (e.g., `deepseek/deepseek-reasoner`) and route automatically in `codex_ask`. MCP threads default to `ephemeral: true` (set `CODEX_PERSIST_THREADS=1` to persist) so Codex Desktop's Recent list stays clean, while `session_key`, project filtering, and "By Thread" timeline grouping keep multi-turn work organized in Codex Monitor.
+Run **DeepSeek Official** (`https://api.deepseek.com`, `deepseek-reasoner` & `deepseek-chat`) or any OpenAI-compatible relay alongside Official Codex in strict isolation without modifying `~/.codex/config.toml`—now supporting **both read-only inspection (`codex_ask`) and full `workspace-write` coding tasks (`codex_run_task` / `codex_start_task`)**:
+- **Zero-Dependency SSE Engine & Local Tool-Calling Loop (`codex_mcp/providers.py`, `codex_mcp/agent_tools.py`)**: Streams `/v1/chat/completions` (with automatic non-SSE JSON fallback), preserves DeepSeek `reasoning_content` across tool turns, compacts older tool outputs, and provides sandboxed workspace tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, cancellable `run_command`) with `.git/` write protection, dangerous-command blocking, and Git change auditing.
+- **Key Isolation & Granular Tool Policies**: Stored locally in `~/.gemini/config/codex-mcp-providers.json` (raw keys or `env:VAR_NAME`), managed exclusively via `codex_app_providers` so main LLMs never see secrets. Configure per-provider `tool_mode` (`auto`, `write_no_cmd`, `read_only`, `disabled`) and `max_tool_rounds` in Monitor UI, plus global workspace-write / shell toggles via `codex_app_settings`.
+- **Autonomous Routing & Session Hygiene**: Enabled provider models appear in `codex_list_models` under `<provider_id>/<model_id>` and route across `codex_ask`, `codex_run_task`, and `codex_start_task`. MCP threads default to `ephemeral: true` (set `CODEX_PERSIST_THREADS=1` to persist) while `session_key`, project filtering, tool-call counters, and "By Thread" timeline grouping keep multi-turn work organized.
 
 ![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 

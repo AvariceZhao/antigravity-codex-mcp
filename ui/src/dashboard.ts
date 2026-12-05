@@ -1154,6 +1154,16 @@ function renderProviders(): void {
       const statusPill = p.enabled
         ? `<span class="pill pill-ok"><span class="dot"></span>${escapeHtml(t("providerEnabled"))}</span>`
         : `<span class="pill"><span class="dot"></span>${escapeHtml(t("providerDisabled"))}</span>`;
+      const toolMode = p.tool_mode || "auto";
+      const toolBadgeLabel =
+        toolMode === "write_no_cmd"
+          ? t("toolBadgeWriteNoCmd")
+          : toolMode === "read_only"
+            ? t("toolBadgeReadOnly")
+            : toolMode === "disabled"
+              ? t("toolBadgeDisabled")
+              : t("toolBadgeAuto");
+      const toolBadgeClass = toolMode === "disabled" ? "pill-warn" : "";
       const latencyPill =
         p.last_latency_ms !== null && p.last_latency_ms !== undefined
           ? `<span class="pill pill-mono">${escapeHtml(p.last_check || "OK")} · ${p.last_latency_ms}ms</span>`
@@ -1169,6 +1179,7 @@ function renderProviders(): void {
                 <span class="provider-name">${escapeHtml(p.name)}</span>
                 <span class="pill ${badgeClass}">${escapeHtml(badgeText)}</span>
                 ${statusPill}
+                <span class="pill ${toolBadgeClass}">${escapeHtml(toolBadgeLabel)}</span>
                 ${p.insecure_skip_verify ? `<span class="pill pill-warn">${escapeHtml(t("sslSkippedBadge"))}</span>` : ""}
                 ${latencyPill}
               </div>
@@ -1495,6 +1506,7 @@ function renderTimeline(): void {
                         <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>#${recs.length - idx} · ${escapeHtml(rec.tool)}</span>
                         ${renderModelBadge(rec.model)}
                         ${renderEffortPips(rec.reasoning_effort)}
+                        ${rec.tool_calls_count ? `<span class="pill pill-mono">${escapeHtml(t("toolCallsCount", { n: rec.tool_calls_count }))}</span>` : ""}
                       </div>
                       <div class="controls mono tabular call-meta">
                         <span>${escapeHtml(formatClockTime(rec.timestamp))}</span>
@@ -1535,6 +1547,7 @@ function renderTimeline(): void {
                 ${renderProviderBadge(rec.provider, rec.provider_kind)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
+                ${rec.tool_calls_count ? `<span class="pill pill-mono">${escapeHtml(t("toolCallsCount", { n: rec.tool_calls_count }))}</span>` : ""}
               </div>
               <div class="controls mono tabular call-meta">
                 <span>${escapeHtml(formatClockTime(rec.timestamp))}</span>
@@ -1917,6 +1930,10 @@ function applyModalPreset(presetKey: string): void {
   if (hdrEl && presetKey === "openrouter" && !hdrEl.value) {
     hdrEl.value = '{"HTTP-Referer": "https://github.com/poliucode/antigravity-codex-mcp"}';
   }
+  const toolModeEl = document.getElementById("pm-tool-mode") as HTMLSelectElement | null;
+  const maxRoundsEl = document.getElementById("pm-max-rounds") as HTMLInputElement | null;
+  if (toolModeEl) toolModeEl.value = "auto";
+  if (maxRoundsEl) maxRoundsEl.value = "24";
   modalModels = [...p.models];
   renderModalTags();
   setModalKeyMode(presetKey === "openrouter" ? "env" : "raw", presetKey === "openrouter" ? "env:OPENROUTER_API_KEY" : "");
@@ -1998,6 +2015,21 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
               <button class="btn btn-sm" type="button" data-pm-add-model="deepseek-chat">+ deepseek-chat</button>
             </div>
           </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="pm-tool-mode">${escapeHtml(t("fieldToolMode"))}</label>
+              <select id="pm-tool-mode" class="input">
+                <option value="auto">${escapeHtml(t("toolModeAuto"))}</option>
+                <option value="write_no_cmd">${escapeHtml(t("toolModeWriteNoCmd"))}</option>
+                <option value="read_only">${escapeHtml(t("toolModeReadOnly"))}</option>
+                <option value="disabled">${escapeHtml(t("toolModeDisabled"))}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pm-max-rounds">${escapeHtml(t("fieldMaxToolRounds"))}</label>
+              <input id="pm-max-rounds" class="input mono" type="number" min="1" max="60" value="24">
+            </div>
+          </div>
           <details style="font-size:12px;">
             <summary class="muted" style="cursor:pointer;user-select:none;">${escapeHtml(t("fieldHeaders"))}</summary>
             <textarea id="pm-headers" class="textarea mono" rows="2" style="margin-top:6px;" placeholder='{"HTTP-Referer": "https://example.com"}'></textarea>
@@ -2024,6 +2056,8 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
     (document.getElementById("pm-headers") as HTMLTextAreaElement).value =
       existing.headers && Object.keys(existing.headers).length ? JSON.stringify(existing.headers) : "";
     (document.getElementById("pm-insecure-ssl") as HTMLInputElement).checked = Boolean(existing.insecure_skip_verify);
+    (document.getElementById("pm-tool-mode") as HTMLSelectElement).value = existing.tool_mode || "auto";
+    (document.getElementById("pm-max-rounds") as HTMLInputElement).value = String(existing.max_tool_rounds || 24);
     modalModels = [...existing.models];
     renderModalTags();
     setModalKeyMode(existing.key_mode || "raw", existing.key_mode === "env" ? existing.api_key_masked : "");
@@ -2111,6 +2145,8 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
       (document.getElementById("pm-tag-input") as HTMLInputElement).value = "";
     }
     const headersRaw = (document.getElementById("pm-headers") as HTMLTextAreaElement)?.value.trim();
+    const roundsRaw = Number((document.getElementById("pm-max-rounds") as HTMLInputElement)?.value || 24);
+    const maxRounds = Number.isFinite(roundsRaw) ? Math.max(1, Math.min(60, Math.round(roundsRaw))) : 24;
     return {
       id: (document.getElementById("pm-id") as HTMLInputElement).value.trim(),
       name: (document.getElementById("pm-name") as HTMLInputElement).value.trim(),
@@ -2120,6 +2156,8 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
       models: [...modalModels],
       headers: headersRaw || {},
       insecure_skip_verify: Boolean((document.getElementById("pm-insecure-ssl") as HTMLInputElement)?.checked),
+      tool_mode: (document.getElementById("pm-tool-mode") as HTMLSelectElement)?.value || "auto",
+      max_tool_rounds: maxRounds,
     };
   };
 

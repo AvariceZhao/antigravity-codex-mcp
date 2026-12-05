@@ -13,7 +13,7 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) to auton
 
 - **常规编码 / 单测 / 中等重构**：优先使用本机默认主力编码模型（如 `gpt-6.2-sol`）+ `medium`（简单清晰改动可用 `low`）。
 - **复杂架构 / 疑难 Bug / 跨模块重重构 / 深度评审**：显式指定更强模型或提升推理等级（如 `gpt-6.2-astra` 或 `gpt-6.2-sol` + `high` / `xhigh`）。
-- **第三方 / 中转模型源路由（如 DeepSeek）**：若 `codex_list_models` 返回了已启用的 `<provider_id>/<model_id>` 模型（例如 `deepseek/deepseek-reasoner`、`deepseek/deepseek-chat`），可在 **`codex_ask`** 中自主路由用于中文深度思考、方案对比、第二意见评审或高性价比分析（同样支持通过返回的 `ext-*` `thread_id` 多轮续聊）；涉及本地文件写入的 `codex_run_task` / `codex_start_task` 仍使用官方 Codex 模型。
+- **第三方 / 中转模型源路由（如 DeepSeek、自定义中转站）**：若 `codex_list_models` 返回了已启用的 `<provider_id>/<model_id>` 模型（例如 `deepseek/deepseek-reasoner`、`deepseek/deepseek-chat`），不仅可在 **`codex_ask`** 中用于中文深度思考、只读看代码与架构评审（传入 `cwd` 即自动开放只读工作区检索工具），也可在支持 OpenAI Function Calling (`tools`) 时直接用于 **`codex_run_task` / `codex_start_task`** 读写修改工作区文件并运行验证命令（同样复用 `ext-*` `thread_id` 与 Git 审计）。
 - **严禁盲猜不存在的模型 ID**：必须使用 `codex_list_models` 返回列表中的 `id`（或省略以使用 `configured_default_model`）。
 
 ## 2. Planner 规划契约

@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 
 from codex_mcp.__version__ import __version__
+from codex_mcp.agent_tools import build_agent_system_prompt, execute_workspace_tool, get_tool_schemas
 
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -192,6 +193,64 @@ def _normalize_provider_usage(raw_usage: dict[str, Any] | None) -> dict[str, int
     }
 
 
+def _merge_usage(acc: dict[str, int] | None, raw: dict[str, Any] | None) -> dict[str, int] | None:
+    norm = _normalize_provider_usage(raw)
+    if norm is None:
+        return acc
+    if acc is None:
+        return dict(norm)
+    for k, v in norm.items():
+        acc[k] = acc.get(k, 0) + v
+    return acc
+
+
+_VALID_TOOL_MODES = ("auto", "write_no_cmd", "read_only", "disabled")
+
+
+def _normalize_tool_mode(val: Any) -> str:
+    mode = str(val or "auto").strip().lower()
+    if mode not in _VALID_TOOL_MODES:
+        raise ValueError(f"tool_mode must be one of {', '.join(_VALID_TOOL_MODES)}.")
+    return mode
+
+
+def _normalize_max_tool_rounds(val: Any) -> int:
+    if val is None or val == "":
+        return 24
+    try:
+        num = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_tool_rounds must be an integer between 1 and 60.") from exc
+    return max(1, min(num, 60))
+
+
+def _compact_tool_history(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_tool_msgs: int = 6,
+    max_old_chars: int = 800,
+) -> list[dict[str, Any]]:
+    """Fold oversized older tool-result messages into head/tail previews to prevent context bloat."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent_tool_msgs:
+        return messages
+    cutoff = tool_indices[-keep_recent_tool_msgs]
+    compacted: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if idx < cutoff and msg.get("role") == "tool":
+            content = str(msg.get("content") or "")
+            if len(content) > max_old_chars:
+                head = content[:360]
+                tail = content[-200:]
+                omitted = len(content) - 560
+                cloned = dict(msg)
+                cloned["content"] = f"{head}\n...[compacted {omitted} chars of earlier tool output]...\n{tail}"
+                compacted.append(cloned)
+                continue
+        compacted.append(msg)
+    return compacted
+
+
 class ProviderStore:
     """Thread-safe local JSON store for third-party / relay OpenAI-compatible providers."""
 
@@ -246,6 +305,8 @@ class ProviderStore:
             "models": list(entry.get("models") or []),
             "headers": dict(entry.get("headers") or {}),
             "insecure_skip_verify": bool(entry.get("insecure_skip_verify", False)),
+            "tool_mode": str(entry.get("tool_mode") or "auto"),
+            "max_tool_rounds": _normalize_max_tool_rounds(entry.get("max_tool_rounds")),
             "last_latency_ms": entry.get("last_latency_ms"),
             "last_check": entry.get("last_check"),
             "updated_at": entry.get("updated_at"),
@@ -305,6 +366,12 @@ class ProviderStore:
             insecure_skip_verify = bool(
                 payload.get("insecure_skip_verify", existing.get("insecure_skip_verify", False) if existing else False)
             )
+            tool_mode = _normalize_tool_mode(
+                payload.get("tool_mode", existing.get("tool_mode", "auto") if existing else "auto")
+            )
+            max_tool_rounds = _normalize_max_tool_rounds(
+                payload.get("max_tool_rounds", existing.get("max_tool_rounds", 24) if existing else 24)
+            )
             record = {
                 "id": pid,
                 "name": name,
@@ -315,6 +382,8 @@ class ProviderStore:
                 "models": models,
                 "headers": headers,
                 "insecure_skip_verify": insecure_skip_verify,
+                "tool_mode": tool_mode,
+                "max_tool_rounds": max_tool_rounds,
                 "last_latency_ms": payload.get("last_latency_ms", existing.get("last_latency_ms") if existing else None),
                 "last_check": payload.get("last_check", existing.get("last_check") if existing else None),
                 "updated_at": now_iso,
@@ -507,6 +576,12 @@ class ProviderManager:
                 "headers": _normalize_headers(draft.get("headers")),
                 "insecure_skip_verify": bool(
                     draft.get("insecure_skip_verify", existing.get("insecure_skip_verify", False) if existing else False)
+                ),
+                "tool_mode": _normalize_tool_mode(
+                    draft.get("tool_mode", existing.get("tool_mode", "auto") if existing else "auto")
+                ),
+                "max_tool_rounds": _normalize_max_tool_rounds(
+                    draft.get("max_tool_rounds", existing.get("max_tool_rounds", 24) if existing else 24)
                 ),
                 "models": models,
             }, saved_id
@@ -758,6 +833,9 @@ class ProviderManager:
         cwd: str = "",
         project: str = "",
         session_key: str | None = None,
+        sandbox: str = "read-only",
+        enable_tools: bool = False,
+        allow_run_command: bool = True,
         timeout_sec: float = 600.0,
         progress_cb: Callable[[str, str | None, str | None, str | None, str, str | None], None] | None = None,
         milestone_cb: Callable[[str, str], None] | None = None,
@@ -769,6 +847,19 @@ class ProviderManager:
         pkind = _infer_kind(pid, provider.get("base_url") or "", provider.get("kind"))
         namespaced_model = f"{pid}/{model_id}"
         effort_label = "reasoning" if _is_reasoning_model(model_id) else "standard"
+        tool_mode = str(provider.get("tool_mode") or "auto").strip().lower()
+        if tool_mode not in _VALID_TOOL_MODES:
+            tool_mode = "auto"
+
+        if sandbox == "workspace-write":
+            if tool_mode == "disabled":
+                raise RuntimeError(
+                    f"{pname} has tool_mode='disabled' (plain text only); enable tools or switch to 'auto' for workspace-write tasks."
+                )
+            if tool_mode == "read_only":
+                raise RuntimeError(
+                    f"{pname} has tool_mode='read_only'; switch provider tool_mode to 'auto' or 'write_no_cmd' for workspace-write tasks."
+                )
 
         prior_messages: list[dict[str, str]] = []
         if thread_id:
@@ -781,7 +872,21 @@ class ProviderManager:
         else:
             tid = f"ext-{pid}-{uuid.uuid4().hex[:10]}"
 
-        messages = [*prior_messages, {"role": "user", "content": prompt}]
+        base_messages: list[dict[str, Any]] = [*prior_messages, {"role": "user", "content": prompt}]
+        effective_sandbox = "read-only" if tool_mode == "read_only" else sandbox
+        allow_cmd = bool(allow_run_command) and (tool_mode != "write_no_cmd")
+        tools_active = bool(enable_tools and tool_mode != "disabled" and cwd and os.path.isdir(cwd))
+        tool_schemas: list[dict[str, Any]] = (
+            get_tool_schemas(effective_sandbox, allow_run_command=allow_cmd) if tools_active else []
+        )
+        if tool_schemas:
+            loop_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": build_agent_system_prompt(cwd, effective_sandbox, allow_run_command=allow_cmd)},
+                *base_messages,
+            ]
+        else:
+            loop_messages = list(base_messages)
+
         secret = resolve_api_key(provider.get("api_key"))
         base_url = _normalize_base_url(provider.get("base_url"))
         extra_headers = dict(provider.get("headers") or {})
@@ -791,12 +896,18 @@ class ProviderManager:
         if progress_cb:
             progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"connecting to {pname}")
 
-        def _open_stream(include_stream_options: bool):
+        def _open_stream(
+            req_messages: list[dict[str, Any]],
+            active_tools: list[dict[str, Any]],
+            include_stream_options: bool,
+        ):
             body_obj: dict[str, Any] = {
                 "model": model_id,
-                "messages": messages,
+                "messages": req_messages,
                 "stream": True,
             }
+            if active_tools:
+                body_obj["tools"] = active_tools
             if include_stream_options:
                 body_obj["stream_options"] = {"include_usage": True}
             data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
@@ -809,82 +920,293 @@ class ProviderManager:
 
         idle_timeout = max(10.0, float(timeout_sec))
         hard_cap = max(idle_timeout * 3.0, 3600.0)
-        reasoning_parts: list[str] = []
-        content_parts: list[str] = []
-        raw_usage: dict[str, Any] | None = None
+        env_rounds = os.environ.get("CODEX_EXTERNAL_MAX_TOOL_ROUNDS", "").strip()
+        if env_rounds:
+            try:
+                max_rounds = max(1, min(int(env_rounds), 60))
+            except ValueError:
+                max_rounds = _normalize_max_tool_rounds(provider.get("max_tool_rounds"))
+        else:
+            max_rounds = _normalize_max_tool_rounds(provider.get("max_tool_rounds"))
+
+        all_reasoning_parts: list[str] = []
+        merged_usage: dict[str, int] | None = None
         seen_reasoning = False
         seen_content = False
+        total_tool_calls = 0
+        final_content_parts: list[str] = []
 
-        try:
-            try:
-                resp = _open_stream(True)
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")
-                if exc.code == 400 and "stream_options" in err_body:
-                    resp = _open_stream(False)
-                else:
+        def _stream_single_round(
+            req_messages: list[dict[str, Any]],
+            active_tools: list[dict[str, Any]],
+        ) -> tuple[str, str, list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+            nonlocal seen_reasoning, seen_content
+            round_reasoning: list[str] = []
+            round_content: list[str] = []
+            round_usage: dict[str, Any] | None = None
+            tc_acc: dict[int, dict[str, Any]] = {}
+            include_stream_opts = True
+            current_tools = active_tools
+            current_msgs = req_messages
+
+            while True:
+                try:
+                    resp = _open_stream(current_msgs, current_tools, include_stream_opts)
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    err_lower = err_body.lower()
+                    if exc.code == 400 and include_stream_opts and "stream_options" in err_body:
+                        include_stream_opts = False
+                        continue
+                    if exc.code == 400 and current_tools and ("tool" in err_lower or "function" in err_lower):
+                        if sandbox == "workspace-write":
+                            raise RuntimeError(
+                                _sanitize_error_text(
+                                    f"{pname} model '{model_id}' does not support OpenAI 'tools' (Function Calling) "
+                                    f"required for workspace-write tasks. HTTP 400: {err_body[:300]}",
+                                    secret,
+                                )
+                            ) from exc
+                        # read-only gracefully falls back to plain-text Q&A
+                        current_tools = []
+                        current_msgs = list(base_messages)
+                        continue
                     raise RuntimeError(_sanitize_error_text(f"{pname} HTTP {exc.code}: {err_body[:400]}", secret)) from exc
 
             with resp:
-                for raw_line in resp:
+                resp_headers = getattr(resp, "headers", None)
+                ctype = str(resp_headers.get("Content-Type", "") if resp_headers else "").lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    try:
+                        parsed = json.loads(raw_body)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("usage"), dict):
+                            round_usage = parsed["usage"]
+                        choices = parsed.get("choices")
+                        if isinstance(choices, list) and choices:
+                            msg = (choices[0] or {}).get("message") or {}
+                            r_val = msg.get("reasoning_content") or msg.get("reasoning")
+                            if isinstance(r_val, str) and r_val:
+                                round_reasoning.append(r_val)
+                                if not seen_reasoning:
+                                    seen_reasoning = True
+                                    if progress_cb:
+                                        progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} reasoning")
+                                    if milestone_cb:
+                                        milestone_cb("reasoning", f"{pname} reasoning")
+                            c_val = msg.get("content")
+                            if isinstance(c_val, str) and c_val:
+                                round_content.append(c_val)
+                                if not seen_content and not current_tools:
+                                    seen_content = True
+                                    if progress_cb:
+                                        progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"streaming from {pname}")
+                                    if milestone_cb:
+                                        milestone_cb("agentMessage", f"Streaming {model_id}")
+                            msg_tcs = msg.get("tool_calls")
+                            if isinstance(msg_tcs, list):
+                                for idx, tc in enumerate(msg_tcs):
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    fn = tc.get("function") or {}
+                                    tc_acc[idx] = {
+                                        "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                                        "type": str(tc.get("type") or "function"),
+                                        "function": {
+                                            "name": str(fn.get("name") or ""),
+                                            "arguments": str(fn.get("arguments") or ""),
+                                        },
+                                    }
+                else:
+                    for raw_line in resp:
+                        if cancel_check is not None and cancel_check():
+                            raise InterruptedError(f"{pname} request was cancelled.")
+                        if (time.monotonic() - t0) > hard_cap:
+                            raise RuntimeError(f"{pname} exceeded hard limit of {hard_cap:.0f}s.")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        if isinstance(chunk.get("usage"), dict):
+                            round_usage = chunk["usage"]
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        delta = (choices[0] or {}).get("delta") or {}
+                        r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                        if isinstance(r_chunk, str) and r_chunk:
+                            round_reasoning.append(r_chunk)
+                            if not seen_reasoning:
+                                seen_reasoning = True
+                                if progress_cb:
+                                    progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} reasoning")
+                                if milestone_cb:
+                                    milestone_cb("reasoning", f"{pname} reasoning")
+                        c_chunk = delta.get("content")
+                        if isinstance(c_chunk, str) and c_chunk:
+                            round_content.append(c_chunk)
+                            if not seen_content and not current_tools:
+                                seen_content = True
+                                if progress_cb:
+                                    progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"streaming from {pname}")
+                                if milestone_cb:
+                                    milestone_cb("agentMessage", f"Streaming {model_id}")
+                        tc_list = delta.get("tool_calls")
+                        if isinstance(tc_list, list):
+                            for tc in tc_list:
+                                if not isinstance(tc, dict):
+                                    continue
+                                idx = int(tc.get("index", 0) or 0)
+                                slot = tc_acc.setdefault(
+                                    idx,
+                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                )
+                                if isinstance(tc.get("id"), str) and tc["id"]:
+                                    slot["id"] = tc["id"]
+                                if isinstance(tc.get("type"), str) and tc["type"]:
+                                    slot["type"] = tc["type"]
+                                fn = tc.get("function")
+                                if isinstance(fn, dict):
+                                    if isinstance(fn.get("name"), str) and fn["name"]:
+                                        slot["function"]["name"] += fn["name"]
+                                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                        slot["function"]["arguments"] += fn["arguments"]
+
+            assembled: list[dict[str, Any]] = []
+            for idx in sorted(tc_acc):
+                item = tc_acc[idx]
+                if not item["id"]:
+                    item["id"] = f"call_{uuid.uuid4().hex[:8]}"
+                assembled.append(item)
+
+            return (
+                "".join(round_content),
+                "".join(round_reasoning),
+                assembled,
+                round_usage,
+                current_tools,
+            )
+
+        try:
+            exhausted_with_tools = False
+            for round_idx in range(max_rounds):
+                if cancel_check is not None and cancel_check():
+                    raise InterruptedError(f"{pname} request was cancelled.")
+                round_input = _compact_tool_history(loop_messages) if round_idx > 0 else loop_messages
+                r_content, r_reasoning, assembled_tcs, r_usage, tool_schemas = _stream_single_round(
+                    round_input, tool_schemas
+                )
+                merged_usage = _merge_usage(merged_usage, r_usage)
+                if r_reasoning:
+                    all_reasoning_parts.append(r_reasoning)
+
+                if not assembled_tcs or not tool_schemas:
+                    final_content_parts = [r_content]
+                    break
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": r_content or "",
+                    "tool_calls": assembled_tcs,
+                }
+                if r_reasoning:
+                    # DeepSeek thinking mode requires reasoning_content across tool-call turns
+                    assistant_msg["reasoning_content"] = r_reasoning
+                loop_messages.append(assistant_msg)
+
+                for tc in assembled_tcs:
                     if cancel_check is not None and cancel_check():
                         raise InterruptedError(f"{pname} request was cancelled.")
-                    if (time.monotonic() - t0) > hard_cap:
-                        raise RuntimeError(f"{pname} exceeded hard limit of {hard_cap:.0f}s.")
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
+                    call_id = tc["id"]
+                    fn = tc.get("function") or {}
+                    fn_name = str(fn.get("name") or "")
+                    raw_args = str(fn.get("arguments") or "").strip()
                     try:
-                        chunk = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    if not isinstance(chunk, dict):
-                        continue
-                    if isinstance(chunk.get("usage"), dict):
-                        raw_usage = chunk["usage"]
-                    choices = chunk.get("choices")
-                    if not isinstance(choices, list) or not choices:
-                        continue
-                    delta = (choices[0] or {}).get("delta") or {}
-                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(r_chunk, str) and r_chunk:
-                        reasoning_parts.append(r_chunk)
-                        if not seen_reasoning:
-                            seen_reasoning = True
-                            if progress_cb:
-                                progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} reasoning")
-                            if milestone_cb:
-                                milestone_cb("reasoning", f"{pname} reasoning")
-                    c_chunk = delta.get("content")
-                    if isinstance(c_chunk, str) and c_chunk:
-                        content_parts.append(c_chunk)
-                        if not seen_content:
-                            seen_content = True
-                            if progress_cb:
-                                progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"streaming from {pname}")
-                            if milestone_cb:
-                                milestone_cb("agentMessage", f"Streaming {model_id}")
+                        parsed_args = json.loads(raw_args) if raw_args else {}
+                    except ValueError as exc:
+                        tool_output = json.dumps({"error": f"Invalid JSON tool arguments: {exc}"}, ensure_ascii=False)
+                        m_kind = "plan"
+                        m_label = f"{fn_name} (invalid args)"
+                    else:
+                        if not isinstance(parsed_args, dict):
+                            tool_output = json.dumps({"error": "Tool arguments must be a JSON object."}, ensure_ascii=False)
+                            m_kind = "plan"
+                            m_label = f"{fn_name} (invalid args)"
+                        else:
+                            tool_output, m_kind, m_label = execute_workspace_tool(
+                                fn_name,
+                                parsed_args,
+                                cwd=cwd,
+                                sandbox=effective_sandbox,
+                                allow_run_command=allow_cmd,
+                                cancel_check=cancel_check,
+                            )
+                    total_tool_calls += 1
+                    if progress_cb:
+                        progress_cb(tid, None, namespaced_model, effort_label, "inProgress", m_label)
+                    if milestone_cb:
+                        milestone_cb(m_kind, m_label)
+                    loop_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": tool_output,
+                        }
+                    )
+
+                if round_idx == max_rounds - 1:
+                    exhausted_with_tools = True
+
+            if exhausted_with_tools:
+                loop_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Maximum tool rounds ({max_rounds}) reached. "
+                            "Do not call more tools; summarize what you inspected/modified and the current status concisely."
+                        ),
+                    }
+                )
+                r_content, r_reasoning, _, r_usage, _ = _stream_single_round(_compact_tool_history(loop_messages), [])
+                merged_usage = _merge_usage(merged_usage, r_usage)
+                if r_reasoning:
+                    all_reasoning_parts.append(r_reasoning)
+                final_content_parts = [r_content]
+
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(_sanitize_error_text(f"{pname} HTTP {exc.code}: {err_body[:400]}", secret)) from exc
         except InterruptedError:
             raise
+        except RuntimeError:
+            raise
         except Exception as exc:
             raise RuntimeError(_sanitize_error_text(str(exc), secret)) from exc
 
-        output_text = "".join(content_parts).strip()
-        reasoning_text = "".join(reasoning_parts).strip()
+        output_text = "".join(final_content_parts).strip()
+        reasoning_text = "\n".join(p.strip() for p in all_reasoning_parts if p.strip()).strip()
         if not output_text:
             raise RuntimeError(f"{pname} completed without returning any assistant content.")
 
-        if milestone_cb:
+        if not seen_content and milestone_cb:
+            milestone_cb("agentMessage", output_text[:200])
+        elif seen_content and milestone_cb:
             milestone_cb("agentMessage", output_text[:200])
 
         with self._lock:
-            updated_messages = [*messages, {"role": "assistant", "content": output_text}]
+            updated_messages = [*base_messages, {"role": "assistant", "content": output_text}]
             prev_meta = self._threads.get(tid, {})
             self._threads[tid] = {
                 "thread_id": tid,
@@ -903,7 +1225,6 @@ class ProviderManager:
                 "turn_count": (prev_meta.get("turn_count") or 0) + 1 if thread_id else 1,
             }
 
-        token_usage = _normalize_provider_usage(raw_usage)
         result: dict[str, Any] = {
             "status": "completed",
             "provider": pid,
@@ -913,12 +1234,14 @@ class ProviderManager:
             "turn_id": None,
             "model": namespaced_model,
             "reasoning_effort": effort_label,
-            "sandbox": "read-only",
+            "sandbox": sandbox,
             "cwd": cwd,
             "duration_ms": int((time.monotonic() - t0) * 1000),
-            "token_usage": token_usage,
+            "token_usage": merged_usage,
             "text": output_text,
         }
+        if total_tool_calls:
+            result["tool_calls_count"] = total_tool_calls
         if reasoning_text:
             result["reasoning_preview"] = reasoning_text[:1200]
         return result

@@ -1506,10 +1506,6 @@ class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
             self.assertIn("deepseek/deepseek-reasoner", ids)
             self.assertIn("deepseek/deepseek-chat", ids)
 
-            # run_task rejects third-party provider clearly
-            with self.assertRaisesRegex(ValueError, "codex_ask"):
-                client.run_task(prompt="edit", cwd=tmp, model="deepseek/deepseek-chat")
-
             turn1_sse = [
                 b'data: {"choices":[{"delta":{"reasoning_content":"Let me analyze step 1."}}]}\n',
                 b'data: {"choices":[{"delta":{"content":"DeepSeek "}}]}\n',
@@ -1766,6 +1762,338 @@ class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
             client.settings = reloaded
             with mock.patch.dict(os.environ, {"CODEX_PERSIST_THREADS": ""}):
                 self.assertTrue(client._persist_threads())
+            client.shutdown()
+
+    def test_agent_tools_sandbox_and_path_boundary(self) -> None:
+        from codex_mcp.agent_tools import execute_workspace_tool, get_tool_schemas
+
+        self.assertEqual([t["function"]["name"] for t in get_tool_schemas("read-only")], ["list_dir", "read_file", "search_files"])
+        self.assertEqual(
+            [t["function"]["name"] for t in get_tool_schemas("workspace-write")],
+            ["list_dir", "read_file", "search_files", "write_file", "edit_file", "delete_file", "run_command"],
+        )
+        self.assertNotIn(
+            "run_command",
+            [t["function"]["name"] for t in get_tool_schemas("workspace-write", allow_run_command=False)],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("VALUE = 1\nVALUE_2 = 1\n", encoding="utf-8")
+            (root / "blob.bin").write_bytes(b"\x00\x01\x02")
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+            listed, kind, _ = execute_workspace_tool("list_dir", {"path": "."}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(kind, "plan")
+            self.assertIn("src/", listed)
+
+            read_out, _, _ = execute_workspace_tool("read_file", {"path": "src/app.py"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("1: VALUE = 1", read_out)
+
+            search_out, skind, _ = execute_workspace_tool("search_files", {"pattern": "VALUE = 1", "glob": "*.py"}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(skind, "webSearch")
+            self.assertIn("src/app.py:1: VALUE = 1", search_out)
+
+            # Binary file & path escape & .git protection must fail safely
+            bin_err, _, _ = execute_workspace_tool("read_file", {"path": "blob.bin"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("binary", json.loads(bin_err)["error"].lower())
+            esc_err, _, _ = execute_workspace_tool("read_file", {"path": "../outside.txt"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("escapes", json.loads(esc_err)["error"].lower())
+            git_err, _, _ = execute_workspace_tool("write_file", {"path": ".git/hooks/pre-commit", "content": "echo hi"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn(".git", json.loads(git_err)["error"])
+
+            # Write tools blocked in read-only sandbox
+            blocked, bkind, _ = execute_workspace_tool("write_file", {"path": "x.txt", "content": "hi"}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(bkind, "fileChange")
+            self.assertIn("blocked", json.loads(blocked)["error"].lower())
+            self.assertFalse((root / "x.txt").exists())
+
+            # Write, ambiguous vs exact edit, and run_command in workspace-write
+            w_out, w_kind, _ = execute_workspace_tool("write_file", {"path": "sub/note.txt", "content": "alpha\nbeta\n"}, cwd=tmp, sandbox="workspace-write")
+            self.assertEqual(w_kind, "fileChange")
+            self.assertTrue(json.loads(w_out)["ok"])
+
+            ambig_out, _, _ = execute_workspace_tool("edit_file", {"path": "src/app.py", "old_text": "= 1", "new_text": "= 2"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("matched 2 times", json.loads(ambig_out)["error"])
+
+            ed_out, ed_kind, _ = execute_workspace_tool("edit_file", {"path": "src/app.py", "old_text": "VALUE = 1", "new_text": "VALUE = 42"}, cwd=tmp, sandbox="workspace-write")
+            self.assertEqual(ed_kind, "fileChange")
+            self.assertTrue(json.loads(ed_out)["ok"])
+            self.assertIn("VALUE = 42", (root / "src" / "app.py").read_text(encoding="utf-8"))
+
+            cmd_out, cmd_kind, _ = execute_workspace_tool(
+                "run_command",
+                {"command": f'"{sys.executable}" -c "import pathlib; print(len(pathlib.Path(\'sub/note.txt\').read_text()))"'},
+                cwd=tmp,
+                sandbox="workspace-write",
+            )
+            self.assertEqual(cmd_kind, "commandExecution")
+            cmd_json = json.loads(cmd_out)
+            self.assertEqual(cmd_json["exit_code"], 0)
+            self.assertIn("11", cmd_json["stdout"])
+
+            # delete_file removes files safely and blocks directories
+            del_dir_err, _, _ = execute_workspace_tool("delete_file", {"path": "sub"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("directory", json.loads(del_dir_err)["error"].lower())
+            del_ok, _, _ = execute_workspace_tool("delete_file", {"path": "sub/note.txt"}, cwd=tmp, sandbox="workspace-write")
+            self.assertTrue(json.loads(del_ok)["deleted"])
+            self.assertFalse((root / "sub" / "note.txt").exists())
+
+            # Dangerous commands and allow_run_command=False are blocked
+            danger_out, _, _ = execute_workspace_tool("run_command", {"command": "git push --force origin main"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("blocked", json.loads(danger_out)["error"].lower())
+            no_cmd_out, _, _ = execute_workspace_tool("run_command", {"command": "echo hi"}, cwd=tmp, sandbox="workspace-write", allow_run_command=False)
+            self.assertIn("disabled", json.loads(no_cmd_out)["error"].lower())
+
+            # Cancellable subprocess aborts quickly when cancel_check flips True
+            started = time.monotonic()
+            checks = 0
+            def flip_cancel():
+                nonlocal checks
+                checks += 1
+                return checks >= 2
+
+            with self.assertRaises(InterruptedError):
+                execute_workspace_tool(
+                    "run_command",
+                    {"command": f'"{sys.executable}" -c "import time; time.sleep(15)"'},
+                    cwd=tmp,
+                    sandbox="workspace-write",
+                    cancel_check=flip_cancel,
+                )
+            self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_third_party_tool_calling_loop_read_and_write_tasks(self) -> None:
+        import io
+        import urllib.error
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            target_file = repo / "calc.py"
+            target_file.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            pstore = ProviderStore(root / "providers.json")
+            pstore.upsert({
+                "id": "deepseek",
+                "name": "DeepSeek 官方",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-ds-tools-test-8888",
+                "models": ["deepseek-reasoner", "deepseek-chat"],
+            })
+            client = codex_client.CodexAppServerClient(sys.executable)
+            client.telemetry = codex_client.TelemetryStore(root / "telemetry.jsonl")
+            client._jobs_path = root / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.providers = ProviderManager(store=pstore, telemetry=client.telemetry)
+
+            def make_sse(chunks: list[dict]):
+                lines = [f"data: {json.dumps(c)}\n".encode("utf-8") for c in chunks]
+                lines.append(b"data: [DONE]\n")
+                class Resp:
+                    def __iter__(self): return iter(lines)
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                return Resp()
+
+            seen_requests: list[dict] = []
+
+            # 1) Read-only ask with explicit cwd executes read_file tool then answers
+            ask_round = 0
+            def fake_urlopen_ask(req, timeout=None, context=None):
+                nonlocal ask_round
+                payload = json.loads(req.data.decode("utf-8"))
+                seen_requests.append(payload)
+                ask_round += 1
+                if ask_round == 1:
+                    return make_sse([
+                        {"choices": [{"delta": {"reasoning_content": "Inspecting calc.py...", "tool_calls": [{"index": 0, "id": "tc_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"calc.py\"}"}}]}}]},
+                        {"usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}},
+                    ])
+                return make_sse([
+                    {"choices": [{"delta": {"content": "calc.py subtracts instead of adding."}}]},
+                    {"usage": {"prompt_tokens": 25, "completion_tokens": 7, "total_tokens": 32}},
+                ])
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen_ask):
+                ask_res = client.ask(prompt="Check calc.py bug", model="deepseek/deepseek-reasoner", cwd=str(repo))
+            self.assertEqual(ask_res["sandbox"], "read-only")
+            self.assertEqual(ask_res["tool_calls_count"], 1)
+            self.assertEqual(ask_res["token_usage"]["total_tokens"], 50)
+            self.assertIn("tools", seen_requests[0])
+            self.assertEqual([t["function"]["name"] for t in seen_requests[0]["tools"]], ["list_dir", "read_file", "search_files"])
+            # DeepSeek thinking mode reasoning_content preserved on assistant tool_call turn
+            self.assertEqual(seen_requests[1]["messages"][-2]["reasoning_content"], "Inspecting calc.py...")
+
+            # 2) workspace-write run_task modifies file, runs command, and produces Git audit
+            seen_requests.clear()
+            task_round = 0
+            def fake_urlopen_task(req, timeout=None, context=None):
+                nonlocal task_round
+                payload = json.loads(req.data.decode("utf-8"))
+                seen_requests.append(payload)
+                task_round += 1
+                if task_round == 1:
+                    return make_sse([
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_edit", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "calc.py", "old_text": "return a - b", "new_text": "return a + b"})}}]}}]},
+                        {"usage": {"prompt_tokens": 15, "completion_tokens": 12, "total_tokens": 27}},
+                    ])
+                if task_round == 2:
+                    return make_sse([
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_cmd", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"command": f'"{sys.executable}" -B -c "import calc; assert calc.add(2, 3) == 5"'})}}]}}]},
+                        {"usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40}},
+                    ])
+                return make_sse([
+                    {"choices": [{"delta": {"content": "Fixed calc.add and verified assertion."}}]},
+                    {"usage": {"prompt_tokens": 45, "completion_tokens": 9, "total_tokens": 54}},
+                ])
+
+            milestones: list[tuple[str, str]] = []
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen_task):
+                task_res = client.run_task(
+                    prompt="Fix calc.add and test it",
+                    cwd=str(repo),
+                    model="deepseek/deepseek-chat",
+                    session_key="fix-calc",
+                    milestone_cb=lambda k, l: milestones.append((k, l)),
+                )
+            self.assertEqual(task_res["sandbox"], "workspace-write")
+            self.assertEqual(task_res["tool_calls_count"], 2)
+            self.assertEqual(task_res["token_usage"]["total_tokens"], 121)
+            self.assertIn("return a + b", target_file.read_text(encoding="utf-8"))
+            self.assertEqual(task_res["changed_files"], [{"path": "calc.py", "status": "M"}])
+            self.assertIn("calc.py", task_res["diff_stat"])
+            self.assertIn("fileChange", [m[0] for m in milestones])
+            self.assertIn("commandExecution", [m[0] for m in milestones])
+
+            # 3) HTTP 400 unsupported tools: read-only degrades gracefully, workspace-write raises clear error
+            def fake_400_tools(req, timeout=None, context=None):
+                payload = json.loads(req.data.decode("utf-8"))
+                if "tools" in payload:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 400, "Bad Request", {},
+                        io.BytesIO(b'{"error":{"message":"tools parameter is not supported by this model"}}'),
+                    )
+                return make_sse([{"choices": [{"delta": {"content": "Plain fallback answer."}}]}])
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_400_tools):
+                fallback_res = client.ask(prompt="Review architecture", model="deepseek/deepseek-chat", cwd=str(repo))
+                self.assertEqual(fallback_res["text"], "Plain fallback answer.")
+                with self.assertRaisesRegex(RuntimeError, "does not support OpenAI 'tools'"):
+                    client.run_task(prompt="Modify code", cwd=str(repo), model="deepseek/deepseek-chat")
+
+            client.shutdown()
+
+    def test_v320_non_sse_compaction_tool_mode_and_settings_gates(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore, _compact_tool_history
+        from codex_mcp.settings import SettingsStore
+
+        # 1) Old tool output compaction folds large older results while keeping recent ones intact
+        msgs = [{"role": "user", "content": "inspect"}]
+        for i in range(8):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}"}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"R{i}-" + ("X" * 1000)})
+        compacted = _compact_tool_history(msgs, keep_recent_tool_msgs=6, max_old_chars=800)
+        tool_msgs = [m for m in compacted if m.get("role") == "tool"]
+        self.assertIn("compacted", tool_msgs[0]["content"])
+        self.assertIn("compacted", tool_msgs[1]["content"])
+        self.assertEqual(len(tool_msgs[2]["content"]), 1003)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "ws"
+            repo.mkdir()
+            (repo / "hello.txt").write_text("world\n", encoding="utf-8")
+
+            pstore = ProviderStore(root / "providers.json")
+            saved = pstore.upsert({
+                "id": "relayjson",
+                "name": "Relay JSON",
+                "base_url": "https://relay.example.com/v1",
+                "api_key": "sk-relay-json-1111",
+                "models": ["model-a"],
+                "tool_mode": "write_no_cmd",
+                "max_tool_rounds": 12,
+            })
+            self.assertEqual(saved["tool_mode"], "write_no_cmd")
+            self.assertEqual(saved["max_tool_rounds"], 12)
+
+            client = codex_client.CodexAppServerClient(sys.executable)
+            client.telemetry = codex_client.TelemetryStore(root / "telemetry.jsonl")
+            client.settings = SettingsStore(root / "settings.json")
+            client._jobs_path = root / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.providers = ProviderManager(store=pstore, telemetry=client.telemetry)
+
+            # 2) Non-SSE application/json fallback handles tool_calls & verifies write_no_cmd omits run_command
+            json_round = 0
+            seen_tools: list[list[str]] = []
+
+            class FakeJsonResp:
+                def __init__(self, payload: dict):
+                    self.headers = {"Content-Type": "application/json; charset=utf-8"}
+                    self._raw = json.dumps(payload).encode("utf-8")
+                def read(self): return self._raw
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            def fake_json_urlopen(req, timeout=None, context=None):
+                nonlocal json_round
+                body = json.loads(req.data.decode("utf-8"))
+                if "tools" in body:
+                    seen_tools.append([t["function"]["name"] for t in body["tools"]])
+                json_round += 1
+                if json_round == 1:
+                    return FakeJsonResp({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_json_1",
+                                    "type": "function",
+                                    "function": {"name": "write_file", "arguments": json.dumps({"path": "out.txt", "content": "created via json"})},
+                                }],
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                    })
+                return FakeJsonResp({
+                    "choices": [{"message": {"role": "assistant", "content": "Created out.txt via non-SSE JSON response."}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+                })
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_json_urlopen):
+                res = client.run_task(prompt="Create out.txt", cwd=str(repo), model="relayjson/model-a")
+            self.assertEqual(res["text"], "Created out.txt via non-SSE JSON response.")
+            self.assertEqual((repo / "out.txt").read_text(encoding="utf-8"), "created via json")
+            self.assertNotIn("run_command", seen_tools[0])
+            self.assertIn("delete_file", seen_tools[0])
+
+            # 3) Provider tool_mode read_only / disabled blocks workspace-write cleanly
+            pstore.upsert({"id": "relayjson", "name": "Relay JSON", "base_url": "https://relay.example.com/v1", "models": ["model-a"], "tool_mode": "read_only"})
+            with self.assertRaisesRegex(RuntimeError, "tool_mode='read_only'"):
+                client.run_task(prompt="edit", cwd=str(repo), model="relayjson/model-a")
+
+            pstore.upsert({"id": "relayjson", "name": "Relay JSON", "base_url": "https://relay.example.com/v1", "models": ["model-a"], "tool_mode": "auto"})
+            # 4) Global settings gate blocks workspace-write when disabled
+            client.settings.update({"allow_external_workspace_write": False})
+            with self.assertRaisesRegex(ValueError, "allow_external_workspace_write"):
+                client.run_task(prompt="edit", cwd=str(repo), model="relayjson/model-a")
+
             client.shutdown()
 
 

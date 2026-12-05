@@ -68,13 +68,13 @@
 
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
-### 5. 模型源（Providers）与 DeepSeek / 第三方中转支持（v3.0 新增）
+### 5. 模型源（Providers）与 DeepSeek / 第三方中转支持（v3.0–v3.2）
 
-支持在不改写 `~/.codex/config.toml`、完全不干扰官方 Codex 通道的前提下，通过独立双引擎扩展**第三方 OpenAI 兼容 API（内置 DeepSeek 官方预设 + 任意中转站）**：
+支持在不改写 `~/.codex/config.toml`、完全不干扰官方 Codex 通道的前提下，通过独立双引擎扩展**第三方 OpenAI 兼容 API（内置 DeepSeek 官方预设 + 任意中转站）**，现已支持**只读代码分析（`codex_ask` + `cwd`）与工作区读写编码（`codex_run_task` / `codex_start_task`）**：
 
-- **零外部依赖标准库客户端（`codex_mcp/providers.py`）**：原生支持 `/v1/chat/completions` SSE 流式响应、DeepSeek `reasoning_content` 深度思考链解析、`usage` Token 统计、活动超时续期及多轮 `ext-*` 会话上下文。
-- **密钥隔离与本地脱敏**：配置独立保存于本机 `~/.gemini/config/codex-mcp-providers.json`（支持直接填入或更安全的 `env:DEEPSEEK_API_KEY` 环境变量引用），全部通过 `app`-only 工具 `codex_app_providers` 在 Monitor UI 中管理，**主对话大模型永远无法读取明文 API Key**。
-- **全链路统一监控与会话分类管理**：所有第三方/中转调用与官方 Codex 一样进入 `TelemetryStore`，支持 7 态粒子球联动；「调用历史」支持**按项目筛选**与**按会话（`thread_id`）分组折叠**；MCP 默认以临时会话（`ephemeral: true`）运行并支持 `session_key` 自动复用线程，不再向 Codex 客户端「最近」列表刷屏。
+- **零外部依赖标准库客户端 + 本地 Tool-Calling Agent 循环（`codex_mcp/providers.py`、`codex_mcp/agent_tools.py`）**：原生支持 `/v1/chat/completions` SSE 流式与非流式 JSON 兼容响应、DeepSeek `reasoning_content` 跨轮思考链保留、历史工具输出自动折叠，以及工作区隔离工具集（只读 `list_dir` / `read_file` / `search_files` 与读写 `write_file` / `edit_file` / `delete_file` / 可中断 `run_command`），并严格保护 `.git/` 目录、拦截高危命令与接入 Git 变更审计。
+- **密钥隔离与细粒度权限控制**：配置独立保存于本机 `~/.gemini/config/codex-mcp-providers.json`（支持 `env:VAR_NAME` 环境变量引用与脱敏返回，**主大模型永不接触明文 Key**）；可在前端弹窗单独配置每个模型源的工具权限 `tool_mode`（`读写+命令` / `仅读写` / `仅只读` / `纯文本`）与最大轮次 `max_tool_rounds`，并在「系统与线程」开关中心提供全局工作区写入与命令执行总开关。
+- **全链路统一监控与会话分类管理**：所有第三方/中转调用与官方 Codex 一样进入 `TelemetryStore`，记录工具调用次数并联动 7 态粒子球；「调用历史」支持**按项目筛选**与**按会话（`thread_id`）分组折叠**；MCP 默认以临时会话（`ephemeral: true`）运行并支持 `session_key` 自动复用线程，不再向 Codex 客户端「最近」列表刷屏。
 
 ![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 

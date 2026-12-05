@@ -246,6 +246,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.steps?.length || 0,
         rec.steps?.[rec.steps.length - 1]?.label || "",
         rec.changed_files?.length || 0,
+        rec.tool_calls_count || 0,
       ])
     : "empty";
   if (!force && sig === lastRenderSig) {
@@ -380,7 +381,10 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     const projPill = projRaw ? `<span class="pill pill-proj">${escapeHtml(projRaw)}</span>` : "";
     const sessPill = rec.session_key ? `<span class="pill pill-sess mono">#${escapeHtml(rec.session_key)}</span>` : "";
     const toolPill = rec.tool ? `<span class="pill mono">${escapeHtml(rec.tool)}</span>` : "";
-    ctxEl.innerHTML = `${srcPill}${modelPill}${projPill}${sessPill}${toolPill}`;
+    const toolCountPill = rec.tool_calls_count
+      ? `<span class="pill mono">${escapeHtml(t("toolCallsCount", { n: rec.tool_calls_count }))}</span>`
+      : "";
+    ctxEl.innerHTML = `${srcPill}${modelPill}${projPill}${sessPill}${toolPill}${toolCountPill}`;
   }
 
   if (stepsEl) {

@@ -872,6 +872,7 @@ class CodexAppServerClient:
         deadline: float | None = None,
     ) -> dict[str, Any]:
         route = self.providers.resolve_route(model, thread_id)
+        explicit_cwd = bool(isinstance(cwd, str) and cwd.strip())
         wait_sec = _resolve_sync_wait(sync_wait_sec)
         if deadline is None:
             deadline = time.monotonic() + wait_sec
@@ -879,7 +880,7 @@ class CodexAppServerClient:
             mode="ask", tool="codex_ask", prompt=prompt, cwd=cwd or self._get_ask_cwd(),
             sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
             thread_id=thread_id, session_key=session_key, timeout_sec=_resolve_timeout(timeout_sec, 600.0),
-            progress_hook=progress_hook, external_route=route,
+            progress_hook=progress_hook, external_route=route, enable_tools=explicit_cwd,
         )
         return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
 
@@ -900,11 +901,9 @@ class CodexAppServerClient:
         progress_hook: Callable[[str], None] | None = None,
         deadline: float | None = None,
     ) -> dict[str, Any]:
-        if self.providers.resolve_route(model, thread_id) is not None:
-            raise ValueError(
-                "Third-party / relay providers currently support 'codex_ask' "
-                "(read-only reasoning, Q&A, code review). Use an Official Codex model for 'codex_run_task'."
-            )
+        route = self.providers.resolve_route(model, thread_id)
+        if route is not None and sandbox == "workspace-write" and not self.settings.get_bool("allow_external_workspace_write", True):
+            raise ValueError("Third-party workspace-write is disabled in Settings (allow_external_workspace_write).")
         wait_sec = _resolve_sync_wait(sync_wait_sec)
         if deadline is None:
             deadline = time.monotonic() + wait_sec
@@ -912,7 +911,7 @@ class CodexAppServerClient:
             mode="task", tool="codex_run_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
             model=model, reasoning_effort=reasoning_effort, thread_id=thread_id, session_key=session_key,
             timeout_sec=_resolve_timeout(timeout_sec, 900.0), progress_hook=progress_hook,
-            progress_cb=progress_cb, milestone_cb=milestone_cb,
+            progress_cb=progress_cb, milestone_cb=milestone_cb, external_route=route, enable_tools=True,
         )
         return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
 
@@ -928,11 +927,10 @@ class CodexAppServerClient:
         session_key: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        if self.providers.resolve_route(model, thread_id) is not None:
-            raise ValueError(
-                "Third-party / relay providers currently support 'codex_ask'. "
-                "Use an Official Codex model for 'codex_start_task'."
-            )
+        route = self.providers.resolve_route(model, thread_id)
+        if route is not None and sandbox == "workspace-write" and not self.settings.get_bool("allow_external_workspace_write", True):
+            raise ValueError("Third-party workspace-write is disabled in Settings (allow_external_workspace_write).")
+        explicit_cwd = bool(isinstance(cwd, str) and cwd.strip())
         if cwd is None:
             if sandbox == "workspace-write":
                 raise ValueError("cwd is required when sandbox is 'workspace-write'")
@@ -942,6 +940,7 @@ class CodexAppServerClient:
             mode="task", tool="codex_start_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
             model=model, reasoning_effort=reasoning_effort, thread_id=thread_id, session_key=session_key,
             timeout_sec=_resolve_timeout(timeout_sec, 1800.0),
+            external_route=route, enable_tools=(sandbox == "workspace-write" or explicit_cwd),
         )
         with self._state_lock:
             return {
@@ -957,6 +956,7 @@ class CodexAppServerClient:
         session_key: str | None = None,
         progress_hook: Callable[[str], None] | None = None, progress_cb: Any = None, milestone_cb: Any = None,
         external_route: tuple[dict[str, Any], str] | None = None,
+        enable_tools: bool = False,
     ) -> tuple[dict[str, Any], threading.Event, object]:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
@@ -1093,6 +1093,8 @@ class CodexAppServerClient:
                             result = self.providers.execute_ask(
                                 provider=ext_provider, model_id=ext_model, prompt=prompt,
                                 thread_id=thread_id, cwd=cwd, project=project, session_key=normalized_session_key,
+                                sandbox=sandbox, enable_tools=enable_tools,
+                                allow_run_command=self.settings.get_bool("allow_external_run_command", True),
                                 timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
                                 cancel_check=is_cancelled,
                             )
@@ -1170,7 +1172,8 @@ class CodexAppServerClient:
             "reasoning_effort": fields.get("reasoning_effort"), "sandbox": fields.get("sandbox"),
             "cwd": fields.get("cwd"), "thread_id": fields.get("thread_id"),
             "duration_ms": fields.get("duration_ms", 0) if result is not None else self._job_elapsed_ms(job),
-            "token_usage": fields.get("token_usage"), "summary_preview": fields.get("text", ""),
+            "token_usage": fields.get("token_usage"), "tool_calls_count": fields.get("tool_calls_count") or 0,
+            "summary_preview": fields.get("text", ""),
             "changed_files": fields.get("changed_files"), "diff_stat": fields.get("diff_stat", ""), "error": job["error"],
         }
 

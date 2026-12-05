@@ -135,6 +135,7 @@ class TelemetryStore:
         provider_kind: str | None = None,
         project: str | None = None,
         session_key: str | None = None,
+        tool_calls_count: int = 0,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -157,6 +158,7 @@ class TelemetryStore:
                 "thread_id": thread_id or active.get("thread_id"),
                 "duration_ms": int(duration_ms),
                 "token_usage": token_usage,
+                "tool_calls_count": int(tool_calls_count or 0),
                 "prompt_preview": active.get("prompt_preview") or "",
                 "summary_preview": (summary_preview or "")[:600] if self.include_content else "",
                 "steps": [dict(step) for step in (active.get("steps") or [])[-8:]],
