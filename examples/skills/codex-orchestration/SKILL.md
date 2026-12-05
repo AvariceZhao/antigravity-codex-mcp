@@ -39,9 +39,11 @@ Codex 可以直接读取 `cwd` 下的代码文件，因此 `prompt` 应简洁结
 3. **结果审计与本地验收**：
    - 检查返回的 `changed_files` 与 `diff_stat`，确认没有越界修改。
    - 在本地运行计划指定的测试或编译命令验证结果。
-4. **返工闭环（最多 2 轮）**：
-   - 若本地测试/编译失败，将关键报错信息通过**同一个 `thread_id`** 发回 `codex_run_task` 要求 Codex 修复，无需从头开新会话。
-   - 若连续 2 轮仍未通过，或发现需求超出原计划假设，停止重试并交回 Planner 重新规划。
+4. **会话复用与降噪（`ephemeral` + `session_key` / `thread_id`）**：
+   - MCP 默认启用临时会话（`ephemeral: True`），不会污染 Codex 客户端侧边栏「最近」列表；若确需持久化可设置 `CODEX_PERSIST_THREADS=1`。
+   - 对同一文档分段阅读、同一模块返工或连续评审，**务必传入一致的 `session_key`（如 `"design-doc"`、`"auth-refactor"`）或直接复用上一次返回的 `thread_id`**，减少零散会话并吃满 Prompt Cache。
+   - **返工闭环（最多 2 轮）**：若本地测试/编译失败，将关键报错信息通过**同一个 `thread_id` 或 `session_key`** 发回 `codex_run_task` 要求 Codex 修复，无需从头开新会话；连续 2 轮仍未通过则交回 Planner 重新规划。
+   - 完成后如需释放某项目全部活跃线程，可调用 `codex_manage_threads(action="close_project", project="<项目名>")`。
 
 ## 5. 强制模型可见性汇报格式
 

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import threading
 import time
 from typing import Any
@@ -72,6 +73,20 @@ def resolve_api_key(raw: str | None) -> str:
             raise ValueError(f"Environment variable '{var_name}' is not set or empty.")
         return secret
     return val
+
+
+def _build_ssl_context(*, insecure_skip_verify: bool = False) -> ssl.SSLContext:
+    """Create an SSL context compatible with enterprise CAs missing X.509 AKI under Python 3.13+."""
+    if insecure_skip_verify:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    ctx = ssl.create_default_context()
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    return ctx
 
 
 def _sanitize_error_text(text: str, secret: str | None = None) -> str:
@@ -230,6 +245,7 @@ class ProviderStore:
             "has_api_key": bool(raw_key.strip()),
             "models": list(entry.get("models") or []),
             "headers": dict(entry.get("headers") or {}),
+            "insecure_skip_verify": bool(entry.get("insecure_skip_verify", False)),
             "last_latency_ms": entry.get("last_latency_ms"),
             "last_check": entry.get("last_check"),
             "updated_at": entry.get("updated_at"),
@@ -286,6 +302,9 @@ class ProviderStore:
                 raise ValueError("API key is required (literal key or env:VAR_NAME).")
 
             enabled = bool(payload.get("enabled", existing.get("enabled", True) if existing else True))
+            insecure_skip_verify = bool(
+                payload.get("insecure_skip_verify", existing.get("insecure_skip_verify", False) if existing else False)
+            )
             record = {
                 "id": pid,
                 "name": name,
@@ -295,6 +314,7 @@ class ProviderStore:
                 "api_key": api_key,
                 "models": models,
                 "headers": headers,
+                "insecure_skip_verify": insecure_skip_verify,
                 "last_latency_ms": payload.get("last_latency_ms", existing.get("last_latency_ms") if existing else None),
                 "last_check": payload.get("last_check", existing.get("last_check") if existing else None),
                 "updated_at": now_iso,
@@ -421,14 +441,31 @@ class ProviderManager:
                     "model": t["model"],
                     "reasoning_effort": t["reasoning_effort"],
                     "cwd": t["cwd"],
+                    "project": t.get("project") or "",
+                    "session_key": t.get("session_key"),
+                    "ephemeral": True,
                     "turn_count": t["turn_count"],
                 }
                 for t in self._threads.values()
             ]
 
+    def has_thread(self, thread_id: str) -> bool:
+        with self._lock:
+            return thread_id in self._threads
+
     def close_thread(self, thread_id: str) -> bool:
         with self._lock:
             return self._threads.pop(thread_id, None) is not None
+
+    def close_project_threads(self, project: str) -> list[str]:
+        target = (project or "").strip()
+        if not target:
+            return []
+        with self._lock:
+            matched = [tid for tid, meta in self._threads.items() if (meta.get("project") or "") == target]
+            for tid in matched:
+                self._threads.pop(tid, None)
+            return matched
 
     def _build_headers(self, api_key: str, extra: dict[str, str] | None = None, *, json_body: bool = False) -> dict[str, str]:
         headers = {
@@ -442,33 +479,122 @@ class ProviderManager:
             headers[k] = v
         return headers
 
-    def test_connection(self, *, provider_id: str | None = None, draft: dict[str, Any] | None = None) -> dict[str, Any]:
-        target: dict[str, Any] | None = None
-        saved_id: str | None = None
+    def _resolve_probe_target(
+        self,
+        *,
+        provider_id: str | None = None,
+        draft: dict[str, Any] | None = None,
+        require_models: bool = True,
+    ) -> tuple[dict[str, Any], str | None]:
         if draft and isinstance(draft, dict):
             draft_id = str(draft.get("id") or "").strip()
             existing = self.store.get_raw(draft_id) if draft_id else None
-            if existing is not None:
-                saved_id = existing["id"]
+            saved_id = existing["id"] if existing is not None else None
             raw_key = str(draft.get("api_key") or "").strip()
             if existing is not None and (not raw_key or raw_key == mask_api_key(existing.get("api_key"))):
                 raw_key = str(existing.get("api_key") or "")
-            target = {
+            raw_models = draft.get("models")
+            models: list[str] = []
+            if raw_models or require_models:
+                models = _normalize_models(
+                    raw_models or (existing.get("models") if existing else ["deepseek-chat"])
+                )
+            return {
                 "id": draft_id or "draft",
                 "name": str(draft.get("name") or draft_id or "Provider").strip(),
                 "base_url": _normalize_base_url(draft.get("base_url")),
                 "api_key": raw_key,
                 "headers": _normalize_headers(draft.get("headers")),
-                "models": _normalize_models(draft.get("models") or (existing.get("models") if existing else ["deepseek-chat"])),
-            }
-        elif provider_id:
+                "insecure_skip_verify": bool(
+                    draft.get("insecure_skip_verify", existing.get("insecure_skip_verify", False) if existing else False)
+                ),
+                "models": models,
+            }, saved_id
+        if provider_id:
             existing = self.store.get_raw(provider_id)
             if existing is None:
                 raise ValueError(f"Unknown provider: {provider_id}")
-            saved_id = existing["id"]
-            target = existing
-        else:
-            raise ValueError("Either 'provider_id' or 'provider' draft is required.")
+            return existing, existing["id"]
+        raise ValueError("Either 'provider_id' or 'provider' draft is required.")
+
+    @staticmethod
+    def _extract_remote_model_ids(parsed: Any) -> list[str]:
+        candidates: list[Any] = []
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("data"), list):
+                candidates = parsed["data"]
+            elif isinstance(parsed.get("models"), list):
+                candidates = parsed["models"]
+        elif isinstance(parsed, list):
+            candidates = parsed
+        seen: set[str] = set()
+        models: list[str] = []
+        for entry in candidates:
+            mid = ""
+            if isinstance(entry, str):
+                mid = entry.strip()
+            elif isinstance(entry, dict):
+                raw_mid = entry.get("id") or entry.get("model") or entry.get("name")
+                if isinstance(raw_mid, str):
+                    mid = raw_mid.strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                models.append(mid)
+        return sorted(models)
+
+    def fetch_remote_models(
+        self, *, provider_id: str | None = None, draft: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        target, saved_id = self._resolve_probe_target(provider_id=provider_id, draft=draft, require_models=False)
+        secret = ""
+        started = time.monotonic()
+        try:
+            secret = resolve_api_key(target.get("api_key"))
+            base_url = target["base_url"]
+            headers = self._build_headers(secret, target.get("headers"))
+            ssl_ctx = _build_ssl_context(insecure_skip_verify=bool(target.get("insecure_skip_verify", False)))
+            req = urllib.request.Request(f"{base_url}/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                latency_ms = max(1, int((time.monotonic() - started) * 1000))
+                parsed = json.loads(body) if body.strip() else {}
+                models = self._extract_remote_model_ids(parsed)
+                return {
+                    "ok": True,
+                    "provider_id": saved_id or target["id"],
+                    "latency_ms": latency_ms,
+                    "status_code": getattr(resp, "status", 200),
+                    "count": len(models),
+                    "models": models,
+                    "message": f"Fetched {len(models)} models ({latency_ms}ms)",
+                }
+        except urllib.error.HTTPError as exc:
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            err_body = exc.read().decode("utf-8", errors="replace")
+            msg = _sanitize_error_text(f"HTTP {exc.code}: {err_body[:240]}", secret)
+            return {
+                "ok": False,
+                "provider_id": saved_id or target["id"],
+                "latency_ms": latency_ms,
+                "status_code": exc.code,
+                "count": 0,
+                "models": [],
+                "message": msg,
+            }
+        except Exception as exc:
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            msg = _sanitize_error_text(str(exc), secret)
+            return {
+                "ok": False,
+                "provider_id": saved_id or target["id"],
+                "latency_ms": latency_ms,
+                "count": 0,
+                "models": [],
+                "message": msg,
+            }
+
+    def test_connection(self, *, provider_id: str | None = None, draft: dict[str, Any] | None = None) -> dict[str, Any]:
+        target, saved_id = self._resolve_probe_target(provider_id=provider_id, draft=draft, require_models=True)
 
         secret = ""
         started = time.monotonic()
@@ -476,11 +602,12 @@ class ProviderManager:
             secret = resolve_api_key(target.get("api_key"))
             base_url = target["base_url"]
             headers = self._build_headers(secret, target.get("headers"))
+            ssl_ctx = _build_ssl_context(insecure_skip_verify=bool(target.get("insecure_skip_verify", False)))
 
             # Probe /models first; fall back to minimal /chat/completions if /models returns 404/405.
             req = urllib.request.Request(f"{base_url}/models", headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=12.0) as resp:
+                with urllib.request.urlopen(req, timeout=12.0, context=ssl_ctx) as resp:
                     body = resp.read().decode("utf-8", errors="replace")
                     latency_ms = max(1, int((time.monotonic() - started) * 1000))
                     parsed = json.loads(body) if body.strip() else {}
@@ -517,7 +644,7 @@ class ProviderManager:
                 headers=self._build_headers(secret, target.get("headers"), json_body=True),
                 method="POST",
             )
-            with urllib.request.urlopen(req2, timeout=15.0) as resp2:
+            with urllib.request.urlopen(req2, timeout=15.0, context=ssl_ctx) as resp2:
                 _ = resp2.read()
                 latency_ms = max(1, int((time.monotonic() - started) * 1000))
                 if saved_id:
@@ -562,7 +689,64 @@ class ProviderManager:
         if action == "test":
             res = self.test_connection(provider_id=provider_id, draft=provider)
             return {"action": "test", **res}
-        raise ValueError("action must be one of: 'list', 'save', 'delete', 'toggle', 'test'.")
+        if action == "fetch_models":
+            res = self.fetch_remote_models(provider_id=provider_id, draft=provider)
+            return {"action": "fetch_models", **res}
+        raise ValueError("action must be one of: 'list', 'save', 'delete', 'toggle', 'test', 'fetch_models'.")
+
+    def get_deepseek_balance(self) -> dict[str, Any]:
+        """Query DeepSeek official `GET /user/balance` for the first enabled DeepSeek provider."""
+        target: dict[str, Any] | None = None
+        for entry in self.store.list_raw():
+            if not entry.get("enabled", True):
+                continue
+            pid = str(entry.get("id") or "")
+            base = str(entry.get("base_url") or "")
+            if _infer_kind(pid, base, entry.get("kind")) == "deepseek":
+                target = entry
+                break
+        if target is None:
+            return {"available": False, "configured": False, "reason": "No enabled DeepSeek provider configured."}
+
+        secret = ""
+        try:
+            secret = resolve_api_key(target.get("api_key"))
+            base_url = _normalize_base_url(target.get("base_url"))
+            headers = self._build_headers(secret, target.get("headers"))
+            ssl_ctx = _build_ssl_context(insecure_skip_verify=bool(target.get("insecure_skip_verify", False)))
+            req = urllib.request.Request(f"{base_url}/user/balance", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=12.0, context=ssl_ctx) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(body) if body.strip() else {}
+                balances = parsed.get("balance_infos") if isinstance(parsed, dict) else []
+                return {
+                    "available": True,
+                    "configured": True,
+                    "provider_id": target["id"],
+                    "provider_name": target.get("name") or target["id"],
+                    "is_available": bool(parsed.get("is_available", True)) if isinstance(parsed, dict) else True,
+                    "balances": list(balances) if isinstance(balances, list) else [],
+                    "fetched_at": int(time.time()),
+                }
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            msg = _sanitize_error_text(f"HTTP {exc.code}: {err_body[:240]}", secret)
+            return {
+                "available": False,
+                "configured": True,
+                "provider_id": target["id"],
+                "provider_name": target.get("name") or target["id"],
+                "reason": msg,
+            }
+        except Exception as exc:
+            msg = _sanitize_error_text(str(exc), secret)
+            return {
+                "available": False,
+                "configured": True,
+                "provider_id": target["id"],
+                "provider_name": target.get("name") or target["id"],
+                "reason": msg,
+            }
 
     def execute_ask(
         self,
@@ -572,6 +756,8 @@ class ProviderManager:
         prompt: str,
         thread_id: str | None = None,
         cwd: str = "",
+        project: str = "",
+        session_key: str | None = None,
         timeout_sec: float = 600.0,
         progress_cb: Callable[[str, str | None, str | None, str | None, str, str | None], None] | None = None,
         milestone_cb: Callable[[str, str], None] | None = None,
@@ -600,6 +786,7 @@ class ProviderManager:
         base_url = _normalize_base_url(provider.get("base_url"))
         extra_headers = dict(provider.get("headers") or {})
         url = f"{base_url}/chat/completions"
+        ssl_ctx = _build_ssl_context(insecure_skip_verify=bool(provider.get("insecure_skip_verify", False)))
 
         if progress_cb:
             progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"connecting to {pname}")
@@ -618,7 +805,7 @@ class ProviderManager:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             # Per-read socket timeout implements activity-based idle renewal!
             read_timeout = max(10.0, float(timeout_sec))
-            return urllib.request.urlopen(req, timeout=read_timeout)
+            return urllib.request.urlopen(req, timeout=read_timeout, context=ssl_ctx)
 
         idle_timeout = max(10.0, float(timeout_sec))
         hard_cap = max(idle_timeout * 3.0, 3600.0)
@@ -698,6 +885,7 @@ class ProviderManager:
 
         with self._lock:
             updated_messages = [*messages, {"role": "assistant", "content": output_text}]
+            prev_meta = self._threads.get(tid, {})
             self._threads[tid] = {
                 "thread_id": tid,
                 "provider": pid,
@@ -707,10 +895,12 @@ class ProviderManager:
                 "raw_model": model_id,
                 "reasoning_effort": effort_label,
                 "cwd": cwd,
+                "project": project or prev_meta.get("project") or "",
+                "session_key": session_key if session_key is not None else prev_meta.get("session_key"),
                 "messages": updated_messages[-40:],
-                "created_at": time.time() if not thread_id else (self._threads.get(tid, {}).get("created_at") or time.time()),
+                "created_at": time.time() if not thread_id else (prev_meta.get("created_at") or time.time()),
                 "last_used": time.time(),
-                "turn_count": (self._threads.get(tid, {}).get("turn_count") or 0) + 1 if thread_id else 1,
+                "turn_count": (prev_meta.get("turn_count") or 0) + 1 if thread_id else 1,
             }
 
         token_usage = _normalize_provider_usage(raw_usage)

@@ -25,6 +25,7 @@ from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
 from codex_mcp.providers import ProviderManager
+from codex_mcp.settings import SettingsStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -43,6 +44,20 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SYNC_WAIT_SEC = 120.0
 MAX_SAFE_WAIT_SEC = 150.0
 MAX_FINISHED_JOBS = 200
+
+
+def _is_temp_ask_cwd(cwd: str | None) -> bool:
+    if not cwd:
+        return True
+    return Path(cwd).name.startswith("codex-mcp-ask-")
+
+
+def _extract_project_name(cwd: str | None) -> str:
+    if _is_temp_ask_cwd(cwd):
+        return ""
+    assert cwd is not None
+    root = _git_root(cwd)
+    return Path(root or cwd).name or os.path.basename(os.path.normpath(cwd))
 
 
 def _validate_wait(value: float, name: str) -> float:
@@ -99,6 +114,7 @@ class CodexAppServerClient:
         self._pending: dict[int, _PendingRequest] = {}
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
         self._threads: dict[str, dict[str, Any]] = {}
+        self._session_threads: dict[str, str] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
@@ -115,6 +131,7 @@ class CodexAppServerClient:
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
         self.telemetry = TelemetryStore()
+        self.settings = SettingsStore()
         self.providers = ProviderManager(telemetry=self.telemetry)
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
@@ -164,6 +181,21 @@ class CodexAppServerClient:
 
     def _allow_api_key(self) -> bool:
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
+
+    def _persist_threads(self) -> bool:
+        raw = os.environ.get("CODEX_PERSIST_THREADS", "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes"}
+        return not self.settings.get_bool("ephemeral_threads", True)
+
+    @staticmethod
+    def _session_scope_key(provider_id: str, cwd: str | None, session_key: str) -> str:
+        if _is_temp_ask_cwd(cwd):
+            canonical_cwd = ""
+        else:
+            assert cwd is not None
+            canonical_cwd = os.path.normcase(os.path.realpath(_git_root(cwd) or cwd))
+        return f"{provider_id}|{canonical_cwd}|{session_key.strip()}"
 
     def _build_env(self) -> dict[str, str]:
         if self._allow_api_key():
@@ -536,21 +568,29 @@ class CodexAppServerClient:
         model: str | None,
         reasoning_effort: str | None,
         thread_id: str | None,
+        session_key: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        project = _extract_project_name(cwd)
         if thread_id:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
+                if tracked is not None and session_key and not tracked.get("session_key"):
+                    tracked["session_key"] = session_key
             if tracked is not None:
                 return thread_id, dict(tracked)
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
+                resumed_cwd = resumed.get("cwd") or cwd
                 meta = {
                     "thread_id": thread_id,
                     "model": resumed.get("model"),
                     "reasoning_effort": resumed.get("reasoningEffort"),
                     "model_provider": resumed.get("modelProvider"),
                     "sandbox": (resumed.get("sandbox") or {}).get("type"),
-                    "cwd": resumed.get("cwd") or cwd,
+                    "cwd": resumed_cwd,
+                    "project": _extract_project_name(resumed_cwd),
+                    "session_key": session_key,
+                    "ephemeral": not self._persist_threads(),
                     "created_at": time.time(),
                     "last_used": time.time(),
                     "turn_count": 0,
@@ -563,11 +603,12 @@ class CodexAppServerClient:
                     f"Thread '{thread_id}' is not active or could not be resumed: {exc}"
                 ) from exc
 
+        ephemeral = not self._persist_threads()
         params: dict[str, Any] = {
             "cwd": cwd,
             "sandbox": sandbox,
             "approvalPolicy": "never",
-            "ephemeral": False,
+            "ephemeral": ephemeral,
         }
         if model:
             params["model"] = model
@@ -579,13 +620,17 @@ class CodexAppServerClient:
         if not new_tid:
             raise RuntimeError("Codex thread/start did not return a thread id.")
 
+        started_cwd = started.get("cwd") or cwd
         meta = {
             "thread_id": new_tid,
             "model": started.get("model"),
             "reasoning_effort": started.get("reasoningEffort"),
             "model_provider": started.get("modelProvider"),
             "sandbox": (started.get("sandbox") or {}).get("type") or sandbox,
-            "cwd": started.get("cwd") or cwd,
+            "cwd": started_cwd,
+            "project": _extract_project_name(started_cwd) or project,
+            "session_key": session_key,
+            "ephemeral": ephemeral,
             "created_at": time.time(),
             "last_used": time.time(),
             "turn_count": 0,
@@ -603,6 +648,7 @@ class CodexAppServerClient:
         model: str | None = None,
         reasoning_effort: str | None = None,
         thread_id: str | None = None,
+        session_key: str | None = None,
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
@@ -623,6 +669,7 @@ class CodexAppServerClient:
             model=model,
             reasoning_effort=reasoning_effort,
             thread_id=thread_id,
+            session_key=session_key,
         )
 
         with self._thread_turn_lock(tid if not thread_id else None):
@@ -812,6 +859,7 @@ class CodexAppServerClient:
         model: str | None = None,
         reasoning_effort: str | None = None,
         thread_id: str | None = None,
+        session_key: str | None = None,
         cwd: str | None = None,
         timeout_sec: float | None = None,
         sync_wait_sec: float | None = None,
@@ -825,8 +873,8 @@ class CodexAppServerClient:
         job, event, sink = self._launch_job(
             mode="ask", tool="codex_ask", prompt=prompt, cwd=cwd or self._get_ask_cwd(),
             sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
-            thread_id=thread_id, timeout_sec=_resolve_timeout(timeout_sec, 600.0), progress_hook=progress_hook,
-            external_route=route,
+            thread_id=thread_id, session_key=session_key, timeout_sec=_resolve_timeout(timeout_sec, 600.0),
+            progress_hook=progress_hook, external_route=route,
         )
         return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
 
@@ -839,6 +887,7 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
+        session_key: str | None = None,
         timeout_sec: float | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
@@ -856,7 +905,7 @@ class CodexAppServerClient:
             deadline = time.monotonic() + wait_sec
         job, event, sink = self._launch_job(
             mode="task", tool="codex_run_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
-            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id,
+            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id, session_key=session_key,
             timeout_sec=_resolve_timeout(timeout_sec, 900.0), progress_hook=progress_hook,
             progress_cb=progress_cb, milestone_cb=milestone_cb,
         )
@@ -871,6 +920,7 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
+        session_key: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         if self.providers.resolve_route(model, thread_id) is not None:
@@ -885,19 +935,21 @@ class CodexAppServerClient:
                 cwd = self._get_ask_cwd()
         job, _, _ = self._launch_job(
             mode="task", tool="codex_start_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
-            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id,
+            model=model, reasoning_effort=reasoning_effort, thread_id=thread_id, session_key=session_key,
             timeout_sec=_resolve_timeout(timeout_sec, 1800.0),
         )
         with self._state_lock:
             return {
                 "job_id": job["job_id"], "status": "running", "cwd": cwd, "sandbox": sandbox,
-                "model": job["model"], "reasoning_effort": job["reasoning_effort"], "thread_id": thread_id,
+                "model": job["model"], "reasoning_effort": job["reasoning_effort"], "thread_id": job["thread_id"],
+                "session_key": job.get("session_key"),
                 "progress_note": "starting", "steps": [], "next_action": self._job_next_action(job["job_id"]),
             }
 
     def _launch_job(
         self, *, mode: str, tool: str, prompt: str, cwd: str | None, sandbox: str,
         model: str | None, reasoning_effort: str | None, thread_id: str | None, timeout_sec: float,
+        session_key: str | None = None,
         progress_hook: Callable[[str], None] | None = None, progress_cb: Any = None, milestone_cb: Any = None,
         external_route: tuple[dict[str, Any], str] | None = None,
     ) -> tuple[dict[str, Any], threading.Event, object]:
@@ -911,6 +963,8 @@ class CodexAppServerClient:
         job_id = uuid.uuid4().hex[:10]
         done_event = threading.Event()
         sink = object()
+        normalized_session_key = session_key.strip() if isinstance(session_key, str) and session_key.strip() else None
+        project = _extract_project_name(cwd)
         if external_route is not None:
             ext_provider, ext_model = external_route
             provider_id = ext_provider["id"]
@@ -922,9 +976,30 @@ class CodexAppServerClient:
             provider_kind = "official"
             init_model = model or defaults.get("default_model")
             init_effort = reasoning_effort or defaults.get("default_reasoning_effort")
+
+        scope_key = (
+            self._session_scope_key(provider_id, cwd, normalized_session_key)
+            if normalized_session_key
+            else None
+        )
+        if not thread_id and scope_key:
+            with self._state_lock:
+                candidate = self._session_threads.get(scope_key)
+                if candidate:
+                    still_active = (
+                        self.providers.has_thread(candidate)
+                        if candidate.startswith("ext-")
+                        else candidate in self._threads
+                    )
+                    if still_active:
+                        thread_id = candidate
+                    else:
+                        self._session_threads.pop(scope_key, None)
+
         job: dict[str, Any] = {
             "job_id": job_id, "tool": tool, "status": "running", "cwd": cwd, "sandbox": sandbox,
             "provider": provider_id, "provider_kind": provider_kind,
+            "project": project, "session_key": normalized_session_key,
             "model": init_model,
             "reasoning_effort": init_effort,
             "thread_id": thread_id, "turn_id": None, "started_at": time.monotonic(),
@@ -934,6 +1009,7 @@ class CodexAppServerClient:
             tool=tool, model=job["model"], reasoning_effort=job["reasoning_effort"], sandbox=sandbox,
             cwd=cwd, prompt=prompt, thread_id=thread_id, job_id=job_id,
             provider=provider_id, provider_kind=provider_kind,
+            project=project, session_key=normalized_session_key,
         )
         with self._state_lock:
             self._jobs[job_id] = job
@@ -1009,15 +1085,21 @@ class CodexAppServerClient:
                         ext_provider, ext_model = external_route
                         result = self.providers.execute_ask(
                             provider=ext_provider, model_id=ext_model, prompt=prompt,
-                            thread_id=thread_id, cwd=cwd, timeout_sec=timeout_sec,
-                            progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
+                            thread_id=thread_id, cwd=cwd, project=project, session_key=normalized_session_key,
+                            timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
+                            cancel_check=is_cancelled,
                         )
                     else:
                         result = self._execute_turn(
                             prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
-                            thread_id=thread_id, timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
-                            cancel_check=is_cancelled,
+                            thread_id=thread_id, session_key=normalized_session_key, timeout_sec=timeout_sec,
+                            progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
                         )
+                    if scope_key and isinstance(result.get("thread_id"), str):
+                        with self._state_lock:
+                            self._session_threads[scope_key] = result["thread_id"]
+                    if normalized_session_key:
+                        result.setdefault("session_key", normalized_session_key)
                     if mode == "task":
                         result.update(compute_git_delta(cwd, before_map))
                     with self._state_lock:
@@ -1069,6 +1151,8 @@ class CodexAppServerClient:
             "call_id": job["call_id"], "status": status, "model": fields.get("model"),
             "provider": fields.get("provider") or job.get("provider") or "codex",
             "provider_kind": fields.get("provider_kind") or job.get("provider_kind") or "official",
+            "project": job.get("project") or _extract_project_name(fields.get("cwd") or job.get("cwd")),
+            "session_key": fields.get("session_key") or job.get("session_key"),
             "reasoning_effort": fields.get("reasoning_effort"), "sandbox": fields.get("sandbox"),
             "cwd": fields.get("cwd"), "thread_id": fields.get("thread_id"),
             "duration_ms": fields.get("duration_ms", 0) if result is not None else self._job_elapsed_ms(job),
@@ -1167,11 +1251,26 @@ class CodexAppServerClient:
                     job["error"] = error
         return self.task_status(job_id)
 
-    def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
+    def _drop_session_mappings_locked(self, thread_ids: set[str]) -> None:
+        if not thread_ids:
+            return
+        stale_keys = [k for k, tid in self._session_threads.items() if tid in thread_ids]
+        for k in stale_keys:
+            self._session_threads.pop(k, None)
+
+    def manage_threads(
+        self, action: str, thread_id: str | None = None, project: str | None = None,
+    ) -> dict[str, Any]:
         if action == "list":
             with self._state_lock:
                 threads = [
-                    {**dict(v), "provider": "codex", "provider_name": "Official Codex", "provider_kind": "official"}
+                    {
+                        **dict(v),
+                        "project": v.get("project") or _extract_project_name(v.get("cwd")),
+                        "provider": "codex",
+                        "provider_name": "Official Codex",
+                        "provider_kind": "official",
+                    }
                     for v in self._threads.values()
                 ]
             threads.extend(self.providers.list_threads())
@@ -1181,13 +1280,18 @@ class CodexAppServerClient:
             if not thread_id:
                 raise ValueError("thread_id is required when action is 'close'.")
             if thread_id.startswith("ext-"):
+                closed = self.providers.close_thread(thread_id)
+                if closed:
+                    with self._state_lock:
+                        self._drop_session_mappings_locked({thread_id})
                 return {
                     "action": "close",
                     "thread_id": thread_id,
-                    "closed": self.providers.close_thread(thread_id),
+                    "closed": closed,
                 }
             with self._state_lock:
                 removed = self._threads.pop(thread_id, None)
+                self._drop_session_mappings_locked({thread_id})
                 if thread_id not in self._thread_lock_users:
                     self._thread_locks.pop(thread_id, None)
             return {
@@ -1196,15 +1300,40 @@ class CodexAppServerClient:
                 "closed": removed is not None,
             }
 
+        if action == "close_project":
+            target = (project or "").strip()
+            if not target:
+                raise ValueError("project is required when action is 'close_project'.")
+            closed_ids: list[str] = []
+            with self._state_lock:
+                for tid, meta in list(self._threads.items()):
+                    pname = meta.get("project") or _extract_project_name(meta.get("cwd"))
+                    if pname == target:
+                        self._threads.pop(tid, None)
+                        closed_ids.append(tid)
+                        if tid not in self._thread_lock_users:
+                            self._thread_locks.pop(tid, None)
+            closed_ids.extend(self.providers.close_project_threads(target))
+            with self._state_lock:
+                self._drop_session_mappings_locked(set(closed_ids))
+            return {
+                "action": "close_project",
+                "project": target,
+                "closed_count": len(closed_ids),
+                "closed_thread_ids": closed_ids,
+            }
+
         if action == "reset":
             with self._lifecycle_lock:
                 self._terminate_proc_locked()
                 with self._state_lock:
-                    cleared = len(self._threads)
+                    cleared_ids = set(self._threads.keys())
+                    cleared = len(cleared_ids)
                     self._clear_threads_locked()
+                    self._drop_session_mappings_locked(cleared_ids)
             return {"action": "reset", "cleared_threads": cleared}
 
-        raise ValueError("action must be one of: 'list', 'close', 'reset'.")
+        raise ValueError("action must be one of: 'list', 'close', 'close_project', 'reset'.")
 
     def manage_providers(
         self,
@@ -1215,6 +1344,18 @@ class CodexAppServerClient:
         provider: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return self.providers.manage(action, provider_id=provider_id, enabled=enabled, provider=provider)
+
+    def manage_settings(
+        self,
+        action: str,
+        *,
+        values: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if action == "get":
+            return {"action": "get", **self.settings.get_all()}
+        if action == "update":
+            return {"action": "update", **self.settings.update(values or {})}
+        raise ValueError("action must be one of: 'get', 'update'.")
 
     def get_telemetry(self, limit: int = 50) -> dict[str, Any]:
         defaults = read_codex_defaults()
@@ -1323,10 +1464,28 @@ class CodexAppServerClient:
         return dict(payload)
 
     def get_rate_limits(self, *, force: bool = False) -> dict[str, Any]:
-        """Read official 5h/weekly rate limits with disk-backed SWR cache (60s fresh TTL)."""
+        """Read official 5h/weekly rate limits (plus optional DeepSeek balance when enabled)."""
+        ds_holder: dict[str, Any] = {}
+        ds_thread: threading.Thread | None = None
+        if self.settings.get_bool("show_deepseek_balance", True):
+            def _fetch_ds() -> None:
+                try:
+                    ds_holder["balance"] = self.providers.get_deepseek_balance()
+                except Exception as exc:
+                    ds_holder["balance"] = {"available": False, "configured": False, "reason": str(exc)}
+            ds_thread = threading.Thread(target=_fetch_ds, daemon=True)
+            ds_thread.start()
+
+        def _attach_ds(payload: dict[str, Any]) -> dict[str, Any]:
+            if ds_thread is not None:
+                ds_thread.join(timeout=13.0)
+                if "balance" in ds_holder:
+                    payload["deepseek_balance"] = ds_holder["balance"]
+            return payload
+
         now = time.monotonic()
         if self._allow_api_key():
-            return self.get_cached_rate_limits() or {}
+            return _attach_ds(self.get_cached_rate_limits() or {})
 
         with self._state_lock:
             cached = self._quota_cache
@@ -1335,7 +1494,7 @@ class CodexAppServerClient:
         if not force and cached is not None:
             age = now - cached[0]
             if age < 60.0:
-                return dict(cached[1])
+                return _attach_ds(dict(cached[1]))
             # Stale-While-Revalidate: return cached immediately and refresh asynchronously
             if not refreshing:
                 with self._state_lock:
@@ -1349,6 +1508,6 @@ class CodexAppServerClient:
                             self._quota_refreshing = False
 
                 threading.Thread(target=_bg_refresh, daemon=True).start()
-            return dict(cached[1])
+            return _attach_ds(dict(cached[1]))
 
-        return self._fetch_rate_limits_live()
+        return _attach_ds(self._fetch_rate_limits_live())

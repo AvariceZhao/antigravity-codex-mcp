@@ -17,6 +17,7 @@ from codex_mcp.git_audit import (
     get_git_status_map,
 )
 from codex_mcp.providers import PROVIDER_PRESETS, ProviderManager, ProviderStore
+from codex_mcp.settings import SETTING_DEFINITIONS, SettingsStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 __all__ = [
@@ -25,6 +26,8 @@ __all__ = [
     "ProviderManager",
     "ProviderStore",
     "PROVIDER_PRESETS",
+    "SettingsStore",
+    "SETTING_DEFINITIONS",
     "TelemetryStore",
     "find_codex_exe",
     "read_codex_defaults",

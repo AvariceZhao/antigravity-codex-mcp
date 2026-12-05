@@ -36,6 +36,7 @@ import {
   type ProviderTestPayload,
   type QuotaPayload,
   type QuotaWindow,
+  type SettingsPayload,
   type TelemetryDay,
   type TelemetryRecord,
   type TelemetrySnapshot,
@@ -298,19 +299,71 @@ body { padding: clamp(10px, 2vw, 20px); }
 .tag-pill button:hover { color: var(--fg-err); }
 .tag-input { border: 0; background: transparent; color: var(--fg-text); outline: none; font: 12px var(--fg-mono); min-width: 140px; flex: 1; }
 .modal-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid var(--fg-border); }
+
+.thread-project-group { display: grid; gap: 8px; padding: 11px 12px; border-radius: var(--fg-radius-sm); border: 1px solid var(--fg-border); background: var(--fg-surface-soft); }
+.thread-project-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.thread-project-title { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 650; }
+.thread-group-turns { display: grid; gap: 8px; }
+.turn-subcard { padding: 9px 11px; border-radius: 9px; border: 1px solid var(--fg-border); background: var(--fg-surface); display: grid; gap: 7px; }
+.pill-proj { color: var(--fg-text); background: var(--fg-surface); }
+.pill-sess { color: var(--fg-accent); background: color-mix(in srgb, var(--fg-accent) 9%, transparent); border-color: color-mix(in srgb, var(--fg-accent) 22%, transparent); }
+
+.remote-picker { display: grid; gap: 8px; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--fg-border-strong); background: var(--fg-surface-2); margin-top: 4px; }
+.remote-picker-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.remote-picker-head input { flex: 1 1 180px; min-width: 0; border: 1px solid var(--fg-border); border-radius: 8px; padding: 5px 8px; background: var(--fg-surface); color: var(--fg-text); font: 12px var(--fg-mono); outline: none; }
+.remote-picker-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 184px; overflow-y: auto; align-content: flex-start; padding-right: 2px; }
+.remote-model-opt {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 7px; border: 1px solid var(--fg-border);
+  background: var(--fg-surface); color: var(--fg-text);
+  font: 11.5px/1.3 var(--fg-mono); cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.remote-model-opt:hover { border-color: var(--fg-border-strong); background: var(--fg-surface-soft); }
+.remote-model-opt[aria-pressed="true"] {
+  border-color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 12%, var(--fg-surface));
+  color: var(--fg-accent);
+  font-weight: 600;
+}
+
+.ds-balance-card {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 11px 14px; border-radius: var(--fg-radius-sm);
+  background: var(--fg-surface-soft); border: 1px solid var(--fg-border);
+}
+.ds-balance-left { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.ds-balance-vals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 14px; }
+.ds-balance-total { font-size: 16px; font-weight: 700; color: var(--fg-text); }
+.ds-balance-sub { font-size: 11px; color: var(--fg-subtle); }
+
+.settings-list { display: grid; gap: 8px; }
+.setting-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 10px 12px; border-radius: var(--fg-radius-sm);
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
+}
+.setting-info { display: grid; gap: 2px; min-width: 0; }
+.setting-title { font-size: 12.5px; font-weight: 600; color: var(--fg-text); }
+.setting-desc { font-size: 11.5px; color: var(--fg-muted); line-height: 1.45; }
+.check-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--fg-muted); cursor: pointer; user-select: none; }
 `;
 
 type Tab = "overview" | "providers" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
 type ProviderFilter = "all" | "official" | "deepseek" | "relay";
+type HistoryView = "flat" | "grouped";
 type ChartMetric = "calls" | "tokens";
 
 let activeTab: Tab = "overview";
 let chartMetric: ChartMetric = "calls";
 const expandedCallIds = new Set<string>();
+const expandedGroupIds = new Set<string>();
 let searchQuery = "";
+let projectFilter = "";
 let modelFilter = "";
 let providerFilter: ProviderFilter = "all";
+let historyView: HistoryView = "flat";
 let typeFilter: TypeFilter = "all";
 let autoRefresh = true;
 let snapshot: TelemetrySnapshot | null = null;
@@ -319,13 +372,21 @@ let quotaData: QuotaPayload | null = null;
 let modelsData: ModelListPayload | null = null;
 let threadsData: ThreadListPayload | null = null;
 let providersData: ProvidersPayload | null = null;
+let settingsData: SettingsPayload | null = null;
 let systemLoaded = false;
+
+function settingEnabled(key: string, fallback = true): boolean {
+  const val = settingsData?.values?.[key];
+  return typeof val === "boolean" ? val : fallback;
+}
 
 let modalEditingId: string | null = null;
 let modalModels: string[] = [];
 let modalKeyMode: "raw" | "env" = "raw";
 let modalKind: "deepseek" | "relay" = "deepseek";
 let modalHasExistingKey = false;
+let remoteFetchedModels: string[] = [];
+let remoteModelQuery = "";
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
@@ -558,12 +619,17 @@ function renderShell(): void {
           <div class="section-head">
             <span class="section-title">${ICONS.history}<h2>${escapeHtml(t("timelineTitle"))}</h2></span>
             <div class="controls">
+              <div class="segmented" role="group">
+                <button type="button" class="seg-btn" data-hist-view="flat" aria-pressed="${historyView === "flat"}">${escapeHtml(t("viewFlat"))}</button>
+                <button type="button" class="seg-btn" data-hist-view="grouped" aria-pressed="${historyView === "grouped"}">${escapeHtml(t("viewGrouped"))}</button>
+              </div>
               <span class="mono tabular muted" id="history-count"></span>
               <button type="button" class="btn btn-subtle" id="export-json">${ICONS.download}<span>${escapeHtml(t("exportJson"))}</span></button>
             </div>
           </div>
           <div class="filters">
             <input type="search" id="history-search" value="${escapeHtml(searchQuery)}" placeholder="${escapeHtml(t("searchPlaceholder"))}">
+            <select id="history-project"><option value="">${escapeHtml(t("allProjects"))}</option></select>
             <select id="history-provider">
               <option value="all" ${providerFilter === "all" ? "selected" : ""}>${escapeHtml(t("providerFilterAll"))}</option>
               <option value="official" ${providerFilter === "official" ? "selected" : ""}>${escapeHtml(t("providerFilterOfficial"))}</option>
@@ -584,6 +650,13 @@ function renderShell(): void {
         </section>
 
         <div class="dashboard-tab" id="tab-system" ${activeTab !== "system" ? "hidden" : ""}>
+          <section class="fg-shell section">
+            <div class="section-head">
+              <span class="section-title">${ICONS.sliders}<h2>${escapeHtml(t("settingsTitle"))}</h2></span>
+              <span class="subtle" style="font-size:11.5px;">${escapeHtml(t("settingsDesc"))}</span>
+            </div>
+            <div id="system-settings" class="settings-list"></div>
+          </section>
           <section class="fg-shell section">
             <div class="section-head">
               <span class="section-title">${SHIELD_SVG}<h2>${escapeHtml(t("healthTitle"))}</h2></span>
@@ -663,22 +736,93 @@ function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, i
     </div>`;
 }
 
+function renderDeepSeekBalanceBlock(q: QuotaPayload | null): string {
+  if (!settingEnabled("show_deepseek_balance", true)) return "";
+  const ds = q?.deepseek_balance;
+  if (!ds) return "";
+  if (!ds.configured) {
+    return `<div class="ds-balance-card">
+      <div class="ds-balance-left">
+        <span class="pill pill-deepseek">${escapeHtml(t("deepseekBalanceTitle"))}</span>
+        <span class="muted" style="font-size:12px;">${escapeHtml(t("deepseekBalanceNotConfigured"))}</span>
+      </div>
+    </div>`;
+  }
+  if (!ds.available) {
+    return `<div class="ds-balance-card">
+      <div class="ds-balance-left">
+        <span class="pill pill-deepseek">${escapeHtml(t("deepseekBalanceTitle"))}</span>
+        <span class="error">${escapeHtml(t("deepseekBalanceUnavailable", { msg: ds.reason || "Error" }))}</span>
+      </div>
+    </div>`;
+  }
+  const infos = ds.balances || [];
+  const valHtml = infos.length
+    ? infos
+        .map((b) => {
+          const cur = b.currency === "CNY" ? "¥" : b.currency === "USD" ? "$" : `${b.currency} `;
+          const parts = [
+            b.topped_up_balance ? t("deepseekBalanceToppedUp", { val: `${cur}${b.topped_up_balance}` }) : "",
+            b.granted_balance ? t("deepseekBalanceGranted", { val: `${cur}${b.granted_balance}` }) : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<div class="ds-balance-vals">
+            <span class="ds-balance-total mono tabular">${escapeHtml(`${cur}${b.total_balance}`)}</span>
+            ${parts ? `<span class="ds-balance-sub mono tabular">${escapeHtml(parts)}</span>` : ""}
+          </div>`;
+        })
+        .join("")
+    : `<span class="mono">—</span>`;
+  return `<div class="ds-balance-card">
+    <div class="ds-balance-left">
+      <span class="pill pill-deepseek">${escapeHtml(t("deepseekBalanceTitle"))}</span>
+      ${ds.provider_name ? `<span class="muted" style="font-size:11.5px;">${escapeHtml(ds.provider_name)}</span>` : ""}
+    </div>
+    ${valHtml}
+  </div>`;
+}
+
 function renderQuotaCard(): string {
+  const showCodex = settingEnabled("show_codex_quota", true);
+  const showDs = settingEnabled("show_deepseek_balance", true);
+  if (!showCodex && !showDs) return "";
+
   const q = quotaData;
   if (!q) return renderQuotaSkeleton();
+
+  const dsBlock = renderDeepSeekBalanceBlock(q);
+  const settingsBtn = `<button type="button" class="btn btn-subtle" id="open-settings">${ICONS.sliders}<span>${escapeHtml(t("openSettings"))}</span></button>`;
+  const refreshBtn = `<button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>`;
+
+  if (!showCodex) {
+    return `<section class="fg-shell section">
+      <div class="section-head">
+        <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("deepseekBalanceTitle"))}</h2></span>
+        <div class="controls">${settingsBtn}${refreshBtn}</div>
+      </div>
+      ${dsBlock}
+    </section>`;
+  }
+
   if (q.mode === "api_key") {
     return `<section class="fg-shell section">
-      <div class="section-head"><span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("quotaTitle"))}</h2></span><span class="pill">API Key</span></div>
+      <div class="section-head">
+        <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("quotaTitle"))}</h2></span>
+        <div class="controls"><span class="pill">API Key</span>${settingsBtn}${refreshBtn}</div>
+      </div>
       <p class="notice">${escapeHtml(t("quotaApiKey"))}</p>
+      ${dsBlock}
     </section>`;
   }
   if (!q.available) {
     return `<section class="fg-shell section">
       <div class="section-head">
         <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("quotaTitle"))}</h2></span>
-        <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+        <div class="controls">${settingsBtn}${refreshBtn}</div>
       </div>
       <p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>
+      ${dsBlock}
     </section>`;
   }
   const plan = (q.plan_type || "ChatGPT").toUpperCase();
@@ -689,13 +833,15 @@ function renderQuotaCard(): string {
         <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("quotaTitle"))}</h2></span>
         <div class="controls">
           <span class="pill pill-official">${SHIELD_SVG} ${escapeHtml(t("quotaSource", { plan }))}</span>
-          <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+          ${settingsBtn}
+          ${refreshBtn}
         </div>
       </div>
       <div class="quota-grid">
         ${renderQuotaWindow(t("quota5h"), q.primary, false)}
         ${renderQuotaWindow(t("quotaWeekly"), q.secondary, true)}
       </div>
+      ${dsBlock}
       ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span></div>` : ""}
     </section>`;
 }
@@ -1005,6 +1151,7 @@ function renderProviders(): void {
                 <span class="provider-name">${escapeHtml(p.name)}</span>
                 <span class="pill ${badgeClass}">${escapeHtml(badgeText)}</span>
                 ${statusPill}
+                ${p.insecure_skip_verify ? `<span class="pill pill-warn">${escapeHtml(t("sslSkippedBadge"))}</span>` : ""}
                 ${latencyPill}
               </div>
               <div class="provider-sub">
@@ -1061,7 +1208,7 @@ function renderProviders(): void {
 
 function renderOverview(): void {
   if (!snapshot) return;
-  if (!quotaData && snapshot.quota) {
+  if (!quotaData && snapshot.quota && !settingEnabled("fresh_quota_on_open", true)) {
     quotaData = snapshot.quota;
   }
   const { active_calls, stats, defaults } = snapshot;
@@ -1089,7 +1236,11 @@ function renderOverview(): void {
     renderLive(extraCalls),
   );
 
-  setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+  setHtmlIfChanged(
+    "overview-quota",
+    JSON.stringify([quotaData, settingEnabled("show_codex_quota", true), settingEnabled("show_deepseek_balance", true), t("quotaTitle")]),
+    renderQuotaCard(),
+  );
 
   const successRate = stats.total_calls ? Math.round((100 * stats.success_count) / stats.total_calls) : 0;
   const models = [...stats.by_model].sort((a, b) => b.calls - a.calls);
@@ -1174,10 +1325,22 @@ function renderOverview(): void {
   setHtmlIfChanged("overview-health", JSON.stringify(healthData), renderHealthCard(true));
 }
 
+function resolveProjectLabel(project?: string | null, cwd?: string | null): string {
+  const trimmed = (project || "").trim();
+  if (trimmed) return trimmed;
+  const raw = (cwd || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!raw) return "";
+  const base = raw.split("/").pop() || "";
+  if (!base || base.startsWith("codex-mcp-ask-")) return "";
+  return base;
+}
+
 function getFilteredHistory(): TelemetryRecord[] {
   if (!snapshot) return [];
   const q = searchQuery.trim().toLowerCase();
   return snapshot.history.filter((rec) => {
+    const recProj = resolveProjectLabel(rec.project, rec.cwd) || "__general__";
+    if (projectFilter && recProj !== projectFilter) return false;
     if (providerFilter !== "all" && resolveSourceKind(rec.provider, rec.provider_kind) !== providerFilter) return false;
     if (modelFilter && rec.model !== modelFilter) return false;
     if (typeFilter === "task" && !rec.tool.includes("task")) return false;
@@ -1189,6 +1352,8 @@ function getFilteredHistory(): TelemetryRecord[] {
       rec.prompt_preview,
       rec.summary_preview,
       rec.model,
+      rec.project || "",
+      rec.session_key || "",
       rec.thread_id || "",
       rec.cwd,
       ...(rec.changed_files || []).map((f) => f.path),
@@ -1199,8 +1364,40 @@ function getFilteredHistory(): TelemetryRecord[] {
   });
 }
 
+function renderHistoryBody(rec: TelemetryRecord): string {
+  return `
+    ${rec.changed_files?.length ? renderFileChips(rec.changed_files) : ""}
+    ${rec.summary_preview ? renderLightMarkdown(rec.summary_preview) : ""}
+    ${rec.diff_stat ? renderColorizedDiff(rec.diff_stat) : ""}
+    ${rec.error ? `<div class="error">${escapeHtml(rec.error)}</div>` : ""}
+    <div class="tokens">${renderTokenBreakdown(rec.token_usage)}</div>
+    <div class="controls">
+      ${rec.prompt_preview ? `<button type="button" class="btn btn-subtle" data-copy-prompt="${escapeHtml(rec.call_id)}">${ICONS.copy}<span>${escapeHtml(t("copyPrompt"))}</span></button>` : ""}
+      ${rec.thread_id ? `<button type="button" class="btn btn-subtle" data-copy-thread="${escapeHtml(rec.thread_id)}">${ICONS.copy}<span>${escapeHtml(t("copyThread"))}</span></button>` : ""}
+    </div>`;
+}
+
 function renderTimeline(): void {
   if (!snapshot) return;
+  const projSelect = document.getElementById("history-project") as HTMLSelectElement | null;
+  if (projSelect) {
+    const projects = new Set<string>();
+    let hasGeneral = false;
+    for (const r of snapshot.history) {
+      const p = resolveProjectLabel(r.project, r.cwd);
+      if (p) projects.add(p);
+      else hasGeneral = true;
+    }
+    const opts =
+      `<option value="">${escapeHtml(t("allProjects"))}</option>` +
+      [...projects]
+        .sort()
+        .map((p) => `<option value="${escapeHtml(p)}" ${p === projectFilter ? "selected" : ""}>${escapeHtml(p)}</option>`)
+        .join("") +
+      (hasGeneral ? `<option value="__general__" ${projectFilter === "__general__" ? "selected" : ""}>${escapeHtml(t("projectGeneral"))}</option>` : "");
+    if (projSelect.innerHTML !== opts) projSelect.innerHTML = opts;
+  }
+
   const select = document.getElementById("history-model") as HTMLSelectElement | null;
   if (select) {
     const models = [...new Set(snapshot.history.map((r) => r.model).filter(Boolean))].sort();
@@ -1220,12 +1417,87 @@ function renderTimeline(): void {
   if (emptyEl) emptyEl.hidden = filtered.length > 0;
 
   const listSig = JSON.stringify([
+    historyView,
     searchQuery,
+    projectFilter,
     providerFilter,
     modelFilter,
     typeFilter,
-    filtered.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id)]),
+    filtered.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id), expandedGroupIds.has(r.thread_id || r.call_id)]),
   ]);
+
+  if (historyView === "grouped") {
+    const groups = new Map<string, TelemetryRecord[]>();
+    for (const rec of filtered) {
+      const key = rec.thread_id || rec.call_id;
+      const arr = groups.get(key);
+      if (arr) arr.push(rec);
+      else groups.set(key, [rec]);
+    }
+    setHtmlIfChanged(
+      "history-list",
+      listSig,
+      [...groups.entries()]
+        .map(([gid, recs]) => {
+          const latest = recs[0];
+          const open = expandedGroupIds.has(gid);
+          const proj = resolveProjectLabel(latest.project, latest.cwd);
+          const sessionTag = recs.find((r) => r.session_key)?.session_key;
+          const totalDur = recs.reduce((acc, r) => acc + (r.duration_ms || 0), 0);
+          const totalTok = recs.reduce((acc, r) => acc + (r.token_usage?.total_tokens || 0), 0);
+          const allOk = recs.every((r) => r.status === "completed");
+          return `
+          <details class="hist-row" data-group-id="${escapeHtml(gid)}" ${open ? "open" : ""}>
+            <summary>
+              <div class="call-head">
+                <div class="controls">
+                  <span class="pill ${allOk ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(t("threadGroupCalls", { n: recs.length }))}</span>
+                  ${proj ? `<span class="pill pill-proj">${escapeHtml(proj)}</span>` : ""}
+                  ${sessionTag ? `<span class="pill pill-sess mono">#${escapeHtml(sessionTag)}</span>` : ""}
+                  ${renderProviderBadge(latest.provider, latest.provider_kind)}
+                  ${renderModelBadge(latest.model)}
+                </div>
+                <div class="controls mono tabular call-meta">
+                  <span>${escapeHtml(formatClockTime(latest.timestamp))}</span>
+                  <span>${formatDuration(totalDur)}</span>
+                  ${totalTok ? `<span>${formatTokens(totalTok)}</span>` : ""}
+                </div>
+              </div>
+              ${latest.prompt_preview ? `<p class="muted" style="margin-top:6px;">${escapeHtml(latest.prompt_preview)}</p>` : ""}
+            </summary>
+            <div class="hist-body">
+              <div class="thread-group-turns">
+                ${recs
+                  .map((rec, idx) => {
+                    const ok = rec.status === "completed";
+                    return `
+                  <div class="turn-subcard" data-call-id="${escapeHtml(rec.call_id)}">
+                    <div class="call-head">
+                      <div class="controls">
+                        <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>#${recs.length - idx} · ${escapeHtml(rec.tool)}</span>
+                        ${renderModelBadge(rec.model)}
+                        ${renderEffortPips(rec.reasoning_effort)}
+                      </div>
+                      <div class="controls mono tabular call-meta">
+                        <span>${escapeHtml(formatClockTime(rec.timestamp))}</span>
+                        <span>${formatDuration(rec.duration_ms)}</span>
+                        ${rec.token_usage ? `<span>${formatTokens(rec.token_usage.total_tokens)}</span>` : ""}
+                      </div>
+                    </div>
+                    ${rec.prompt_preview ? `<p class="muted">${escapeHtml(rec.prompt_preview)}</p>` : ""}
+                    ${renderHistoryBody(rec)}
+                  </div>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+          </details>`;
+        })
+        .join(""),
+    );
+    return;
+  }
+
   setHtmlIfChanged(
     "history-list",
     listSig,
@@ -1233,12 +1505,15 @@ function renderTimeline(): void {
       .map((rec) => {
         const open = expandedCallIds.has(rec.call_id);
         const ok = rec.status === "completed";
+        const proj = resolveProjectLabel(rec.project, rec.cwd);
         return `
         <details class="hist-row" data-call-id="${escapeHtml(rec.call_id)}" ${open ? "open" : ""}>
           <summary>
             <div class="call-head">
               <div class="controls">
                 <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(rec.tool)}</span>
+                ${proj ? `<span class="pill pill-proj">${escapeHtml(proj)}</span>` : ""}
+                ${rec.session_key ? `<span class="pill pill-sess mono">#${escapeHtml(rec.session_key)}</span>` : ""}
                 ${renderProviderBadge(rec.provider, rec.provider_kind)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
@@ -1251,24 +1526,44 @@ function renderTimeline(): void {
             </div>
             ${rec.prompt_preview ? `<p class="muted" style="margin-top:6px;">${escapeHtml(rec.prompt_preview)}</p>` : ""}
           </summary>
-          <div class="hist-body">
-            ${rec.changed_files?.length ? renderFileChips(rec.changed_files) : ""}
-            ${rec.summary_preview ? renderLightMarkdown(rec.summary_preview) : ""}
-            ${rec.diff_stat ? renderColorizedDiff(rec.diff_stat) : ""}
-            ${rec.error ? `<div class="error">${escapeHtml(rec.error)}</div>` : ""}
-            <div class="tokens">${renderTokenBreakdown(rec.token_usage)}</div>
-            <div class="controls">
-              ${rec.prompt_preview ? `<button type="button" class="btn btn-subtle" data-copy-prompt="${escapeHtml(rec.call_id)}">${ICONS.copy}<span>${escapeHtml(t("copyPrompt"))}</span></button>` : ""}
-              ${rec.thread_id ? `<button type="button" class="btn btn-subtle" data-copy-thread="${escapeHtml(rec.thread_id)}">${ICONS.copy}<span>${escapeHtml(t("copyThread"))}</span></button>` : ""}
-            </div>
-          </div>
+          <div class="hist-body">${renderHistoryBody(rec)}</div>
         </details>`;
       })
       .join(""),
   );
 }
 
+function renderSettingsPanel(): void {
+  const defs = settingsData?.definitions || [];
+  const vals = settingsData?.values || {};
+  const isZh = t("tabSystem") === "系统与线程";
+  setHtmlIfChanged(
+    "system-settings",
+    JSON.stringify([defs, vals, isZh]),
+    defs.length
+      ? defs
+          .map((d) => {
+            const checked = typeof vals[d.key] === "boolean" ? vals[d.key] : d.default;
+            const title = isZh ? d.label_zh : d.label_en;
+            const desc = isZh ? d.desc_zh : d.desc_en;
+            return `<div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-title">${escapeHtml(title)}</span>
+                <span class="setting-desc">${escapeHtml(desc)}</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" ${checked ? "checked" : ""} data-setting-toggle="${escapeHtml(d.key)}">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
+            </div>`;
+          })
+          .join("")
+      : `<p class="notice">${escapeHtml(t("healthChecking"))}</p>`,
+  );
+}
+
 function renderSystem(): void {
+  renderSettingsPanel();
   setHtmlIfChanged("system-health", JSON.stringify(healthData), renderHealthCard(false));
 
   setHtmlIfChanged(
@@ -1298,30 +1593,54 @@ function renderSystem(): void {
   );
 
   const list = threadsData?.threads || [];
+  const grouped = new Map<string, typeof list>();
+  for (const th of list) {
+    const p = resolveProjectLabel(th.project, th.cwd) || t("projectGeneral");
+    const arr = grouped.get(p);
+    if (arr) arr.push(th);
+    else grouped.set(p, [th]);
+  }
   setHtmlIfChanged(
     "thread-list",
-    JSON.stringify(list),
+    JSON.stringify([list, t("tabSystem")]),
     list.length
-      ? list
-          .map(
-            (th) => `
-        <article class="thread">
-          <div class="call-head">
-            <div class="controls">
-              <span class="mono" style="font-size:12px;">${escapeHtml(th.thread_id)}</span>
-              ${renderProviderBadge(th.provider, th.provider_kind)}
-              ${renderModelBadge(th.model)}
-              ${renderEffortPips(th.reasoning_effort)}
+      ? [...grouped.entries()]
+          .map(([projName, items]) => {
+            const hasRealProject = items.some((th) => Boolean(resolveProjectLabel(th.project, th.cwd)));
+            return `
+          <div class="thread-project-group">
+            <div class="thread-project-head">
+              <span class="thread-project-title">
+                <span>${escapeHtml(projName)}</span>
+                <span class="pill pill-mono">${items.length}</span>
+              </span>
+              ${hasRealProject ? `<button type="button" class="btn btn-sm btn-danger" data-close-project="${escapeHtml(projName)}">${escapeHtml(t("closeProjectThreads"))}</button>` : ""}
             </div>
-            <div class="controls">
-              <span class="muted" style="font-size:11.5px;">${escapeHtml(t("turnsCount", { n: th.turn_count }))}</span>
-              <button type="button" class="btn btn-subtle" data-copy-thread="${escapeHtml(th.thread_id)}">${ICONS.copy}<span>${escapeHtml(t("copyThread"))}</span></button>
-              <button type="button" class="btn btn-danger" data-close-thread="${escapeHtml(th.thread_id)}">${escapeHtml(t("closeThread"))}</button>
-            </div>
-          </div>
-          <span class="mono subtle" style="font-size:11px;">${escapeHtml(th.cwd)}</span>
-        </article>`,
-          )
+            ${items
+              .map(
+                (th) => `
+              <article class="thread">
+                <div class="call-head">
+                  <div class="controls">
+                    <span class="mono" style="font-size:12px;">${escapeHtml(th.thread_id)}</span>
+                    ${th.ephemeral ? `<span class="pill">${escapeHtml(t("ephemeralBadge"))}</span>` : ""}
+                    ${th.session_key ? `<span class="pill pill-sess mono">#${escapeHtml(th.session_key)}</span>` : ""}
+                    ${renderProviderBadge(th.provider, th.provider_kind)}
+                    ${renderModelBadge(th.model)}
+                    ${renderEffortPips(th.reasoning_effort)}
+                  </div>
+                  <div class="controls">
+                    <span class="muted" style="font-size:11.5px;">${escapeHtml(t("turnsCount", { n: th.turn_count }))}</span>
+                    <button type="button" class="btn btn-subtle" data-copy-thread="${escapeHtml(th.thread_id)}">${ICONS.copy}<span>${escapeHtml(t("copyThread"))}</span></button>
+                    <button type="button" class="btn btn-danger" data-close-thread="${escapeHtml(th.thread_id)}">${escapeHtml(t("closeThread"))}</button>
+                  </div>
+                </div>
+                <span class="mono subtle" style="font-size:11px;">${escapeHtml(th.cwd)}</span>
+              </article>`,
+              )
+              .join("")}
+          </div>`;
+          })
           .join("")
       : `<p class="notice">${escapeHtml(t("noThreads"))}</p>`,
   );
@@ -1374,10 +1693,32 @@ async function fetchQuota(force = false): Promise<void> {
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
       quotaData = data;
-      setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+      setHtmlIfChanged(
+        "overview-quota",
+        JSON.stringify([quotaData, settingEnabled("show_codex_quota", true), settingEnabled("show_deepseek_balance", true), t("quotaTitle")]),
+        renderQuotaCard(),
+      );
     }
   } catch {
     // Quota endpoint is best-effort.
+  }
+}
+
+async function fetchSettings(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_settings", arguments: { action: "get" } });
+    const data = extractStructuredPayload<SettingsPayload>(res);
+    if (data) {
+      settingsData = data;
+      renderSettingsPanel();
+      setHtmlIfChanged(
+        "overview-quota",
+        JSON.stringify([quotaData, settingEnabled("show_codex_quota", true), settingEnabled("show_deepseek_balance", true), t("quotaTitle")]),
+        renderQuotaCard(),
+      );
+    }
+  } catch {
+    // Settings endpoint is best-effort.
   }
 }
 
@@ -1397,6 +1738,7 @@ async function fetchProviders(): Promise<void> {
 async function fetchSystem(): Promise<void> {
   systemLoaded = true;
   await Promise.all([
+    fetchSettings(),
     fetchHealth(),
     app
       .callServerTool({ name: "codex_app_models", arguments: {} })
@@ -1438,8 +1780,80 @@ function renderModalTags(): void {
     pill.querySelector("button")?.addEventListener("click", () => {
       modalModels.splice(idx, 1);
       renderModalTags();
+      renderRemotePicker();
     });
     editor.insertBefore(pill, input);
+  });
+}
+
+function renderRemotePicker(): void {
+  const picker = document.getElementById("pm-remote-picker");
+  if (!picker) return;
+  if (!remoteFetchedModels.length) {
+    picker.hidden = true;
+    picker.innerHTML = "";
+    return;
+  }
+  picker.hidden = false;
+  const q = remoteModelQuery.trim().toLowerCase();
+  const filtered = q
+    ? remoteFetchedModels.filter((m) => m.toLowerCase().includes(q))
+    : remoteFetchedModels;
+  const listEl = document.getElementById("pm-remote-list");
+  if (!listEl) {
+    picker.innerHTML = `
+      <div class="remote-picker-head">
+        <input id="pm-remote-search" type="search" value="${escapeHtml(remoteModelQuery)}" placeholder="${escapeHtml(t("searchRemoteModels"))}">
+        <span id="pm-remote-count" class="subtle mono" style="font-size:11px;"></span>
+        <button id="pm-remote-select-all" class="btn btn-sm" type="button">${escapeHtml(t("selectAllFiltered"))}</button>
+        <button id="pm-remote-hide" class="btn btn-sm btn-subtle" type="button">${escapeHtml(t("collapsePicker"))}</button>
+      </div>
+      <div id="pm-remote-list" class="remote-picker-list"></div>`;
+    document.getElementById("pm-remote-search")?.addEventListener("input", (ev) => {
+      remoteModelQuery = (ev.target as HTMLInputElement).value;
+      renderRemotePicker();
+    });
+    document.getElementById("pm-remote-select-all")?.addEventListener("click", () => {
+      const qNow = remoteModelQuery.trim().toLowerCase();
+      const shown = qNow ? remoteFetchedModels.filter((m) => m.toLowerCase().includes(qNow)) : remoteFetchedModels;
+      for (const m of shown) {
+        if (!modalModels.includes(m)) modalModels.push(m);
+      }
+      renderModalTags();
+      renderRemotePicker();
+    });
+    document.getElementById("pm-remote-hide")?.addEventListener("click", () => {
+      remoteFetchedModels = [];
+      remoteModelQuery = "";
+      renderRemotePicker();
+    });
+  }
+  const countEl = document.getElementById("pm-remote-count");
+  if (countEl) {
+    const selectedInRemote = remoteFetchedModels.filter((m) => modalModels.includes(m)).length;
+    countEl.textContent = `${t("selectedCount", { n: selectedInRemote })} / ${filtered.length}`;
+  }
+  const body = document.getElementById("pm-remote-list");
+  if (!body) return;
+  body.innerHTML = filtered.length
+    ? filtered
+        .map((m) => {
+          const active = modalModels.includes(m);
+          return `<button type="button" class="remote-model-opt" data-remote-model="${escapeHtml(m)}" aria-pressed="${active}">
+            ${active ? ICONS.check : ""}<span>${escapeHtml(m)}</span>
+          </button>`;
+        })
+        .join("")
+    : `<span class="muted" style="font-size:11.5px;">${escapeHtml(t("noMatchingRemoteModels"))}</span>`;
+  body.querySelectorAll<HTMLButtonElement>("[data-remote-model]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mid = btn.dataset.remoteModel!;
+      const existingIdx = modalModels.indexOf(mid);
+      if (existingIdx >= 0) modalModels.splice(existingIdx, 1);
+      else modalModels.push(mid);
+      renderModalTags();
+      renderRemotePicker();
+    });
   });
 }
 
@@ -1495,6 +1909,8 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
   modalEditingId = existing ? existing.id : null;
   modalHasExistingKey = Boolean(existing?.has_api_key);
   modalKind = existing?.kind === "deepseek" ? "deepseek" : presetKey === "deepseek" ? "deepseek" : "relay";
+  remoteFetchedModels = [];
+  remoteModelQuery = "";
 
   const title = existing
     ? t("modalTitleEdit", { name: existing.name })
@@ -1550,10 +1966,14 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
             </div>
           </div>
           <div class="field">
-            <label><span>${escapeHtml(t("fieldModels"))}</span></label>
+            <label>
+              <span>${escapeHtml(t("fieldModels"))}</span>
+              <button id="pm-fetch-models" class="btn btn-sm" type="button">${ICONS.refresh}<span>${escapeHtml(t("fetchModels"))}</span></button>
+            </label>
             <div id="pm-tag-editor" class="tag-editor">
               <input id="pm-tag-input" class="tag-input" placeholder="${escapeHtml(t("modelsPlaceholder"))}">
             </div>
+            <div id="pm-remote-picker" class="remote-picker" hidden></div>
             <div class="preset-row" style="margin-top:2px;">
               <span class="subtle" style="font-size:11px;">${escapeHtml(t("quickAddModels"))}</span>
               <button class="btn btn-sm" type="button" data-pm-add-model="deepseek-reasoner">+ deepseek-reasoner</button>
@@ -1563,6 +1983,10 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
           <details style="font-size:12px;">
             <summary class="muted" style="cursor:pointer;user-select:none;">${escapeHtml(t("fieldHeaders"))}</summary>
             <textarea id="pm-headers" class="textarea mono" rows="2" style="margin-top:6px;" placeholder='{"HTTP-Referer": "https://example.com"}'></textarea>
+            <label class="check-row">
+              <input id="pm-insecure-ssl" type="checkbox">
+              <span>${escapeHtml(t("fieldInsecureSsl"))}</span>
+            </label>
           </details>
           <div class="modal-foot">
             <button id="pm-test" class="btn" type="button">${ICONS.refresh}<span>${escapeHtml(t("providerTest"))}</span></button>
@@ -1581,6 +2005,7 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
     (document.getElementById("pm-url") as HTMLInputElement).value = existing.base_url;
     (document.getElementById("pm-headers") as HTMLTextAreaElement).value =
       existing.headers && Object.keys(existing.headers).length ? JSON.stringify(existing.headers) : "";
+    (document.getElementById("pm-insecure-ssl") as HTMLInputElement).checked = Boolean(existing.insecure_skip_verify);
     modalModels = [...existing.models];
     renderModalTags();
     setModalKeyMode(existing.key_mode || "raw", existing.key_mode === "env" ? existing.api_key_masked : "");
@@ -1614,6 +2039,7 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
       if (val && !modalModels.includes(val)) {
         modalModels.push(val);
         renderModalTags();
+        renderRemotePicker();
       }
       inp.value = "";
     }
@@ -1624,8 +2050,39 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
       if (!modalModels.includes(m)) {
         modalModels.push(m);
         renderModalTags();
+        renderRemotePicker();
       }
     });
+  });
+
+  document.getElementById("pm-fetch-models")?.addEventListener("click", async () => {
+    const btn = document.getElementById("pm-fetch-models") as HTMLButtonElement | null;
+    if (!btn) return;
+    btn.disabled = true;
+    btn.classList.add("is-spinning");
+    btn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("fetchingModels"))}</span>`;
+    try {
+      const draft = readDraft();
+      const res = await app.callServerTool({
+        name: "codex_app_providers",
+        arguments: { action: "fetch_models", provider: draft },
+      });
+      const payload = extractStructuredPayload<{ ok?: boolean; models?: string[]; count?: number; message?: string }>(res);
+      if (payload?.ok && Array.isArray(payload.models) && payload.models.length) {
+        remoteFetchedModels = payload.models;
+        remoteModelQuery = "";
+        renderRemotePicker();
+        showToast(t("fetchedModelsCount", { n: payload.models.length }));
+      } else {
+        showToast(t("fetchModelsFail", { msg: payload?.message || "No models returned" }));
+      }
+    } catch (err) {
+      showToast(t("fetchModelsFail", { msg: String(err) }));
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("is-spinning");
+      btn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(t("fetchModels"))}</span>`;
+    }
   });
 
   const readDraft = () => {
@@ -1644,6 +2101,7 @@ function openProviderModal(editProviderId?: string, presetKey?: string): void {
       api_key: (document.getElementById("pm-key") as HTMLInputElement).value.trim(),
       models: [...modalModels],
       headers: headersRaw || {},
+      insecure_skip_verify: Boolean((document.getElementById("pm-insecure-ssl") as HTMLInputElement)?.checked),
     };
   };
 
@@ -1710,6 +2168,10 @@ function bindInputEvents(): void {
     searchQuery = (e.target as HTMLInputElement).value;
     renderTimeline();
   });
+  document.getElementById("history-project")?.addEventListener("change", (e) => {
+    projectFilter = (e.target as HTMLSelectElement).value;
+    renderTimeline();
+  });
   document.getElementById("history-provider")?.addEventListener("change", (e) => {
     providerFilter = (e.target as HTMLSelectElement).value as ProviderFilter;
     renderTimeline();
@@ -1741,6 +2203,35 @@ function bindInputEvents(): void {
       showToast(String(err));
     }
   });
+  document.getElementById("system-settings")?.addEventListener("change", async (e) => {
+    const toggle = (e.target as HTMLElement).closest<HTMLInputElement>("input[data-setting-toggle]");
+    if (!toggle) return;
+    const key = toggle.dataset.settingToggle!;
+    const val = toggle.checked;
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_settings",
+        arguments: { action: "update", values: { [key]: val } },
+      });
+      const data = extractStructuredPayload<SettingsPayload>(res);
+      if (data) {
+        settingsData = data;
+        renderSettingsPanel();
+        setHtmlIfChanged(
+          "overview-quota",
+          JSON.stringify([quotaData, settingEnabled("show_codex_quota", true), settingEnabled("show_deepseek_balance", true), t("quotaTitle")]),
+          renderQuotaCard(),
+        );
+        showToast(t("settingsSavedToast"));
+        if (key === "show_deepseek_balance" && val) {
+          void fetchQuota(true);
+        }
+      }
+    } catch (err) {
+      toggle.checked = !val;
+      showToast(String(err));
+    }
+  });
 }
 
 root.addEventListener(
@@ -1748,9 +2239,15 @@ root.addEventListener(
   (event) => {
     const details = event.target as HTMLDetailsElement;
     const callId = details.dataset?.callId;
-    if (!callId) return;
-    if (details.open) expandedCallIds.add(callId);
-    else expandedCallIds.delete(callId);
+    if (callId) {
+      if (details.open) expandedCallIds.add(callId);
+      else expandedCallIds.delete(callId);
+    }
+    const groupId = details.dataset?.groupId;
+    if (groupId) {
+      if (details.open) expandedGroupIds.add(groupId);
+      else expandedGroupIds.delete(groupId);
+    }
   },
   true,
 );
@@ -1847,6 +2344,14 @@ root.addEventListener("click", async (event) => {
     renderOverview();
     return;
   }
+  if (button.dataset.histView) {
+    historyView = button.dataset.histView as HistoryView;
+    root.querySelectorAll<HTMLButtonElement>("[data-hist-view]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.histView === historyView));
+    });
+    renderTimeline();
+    return;
+  }
   if (button.dataset.filter) {
     typeFilter = button.dataset.filter as TypeFilter;
     root.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((b) => {
@@ -1937,6 +2442,12 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.id === "open-settings") {
+    activeTab = "system";
+    renderShell();
+    if (!systemLoaded) void fetchSystem();
+    return;
+  }
   if (button.id === "refresh-quota") {
     void runRefreshAction("refresh-quota", t("refreshing"), t("quotaRefresh"), ["overview-quota"], false, async () => {
       await fetchQuota(true);
@@ -1977,6 +2488,17 @@ root.addEventListener("click", async (event) => {
     await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: button.dataset.cancel } });
     showToast(t("cancelledToast"));
     await fetchTelemetry();
+    return;
+  }
+  if (button.dataset.closeProject) {
+    const project = button.dataset.closeProject;
+    const res = await app.callServerTool({
+      name: "codex_app_threads",
+      arguments: { action: "close_project", project },
+    });
+    const payload = extractStructuredPayload<{ closed_count?: number }>(res);
+    showToast(t("closedProjectThreadsToast", { project, n: payload?.closed_count ?? 0 }));
+    await fetchSystem();
     return;
   }
   if (button.dataset.closeThread) {
@@ -2054,4 +2576,4 @@ orbInstance?.redraw();
 void fetchTelemetry();
 void fetchProviders();
 void fetchHealth();
-void fetchQuota(false);
+void fetchSettings().then(() => fetchQuota(settingEnabled("fresh_quota_on_open", true)));

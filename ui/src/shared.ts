@@ -84,6 +84,8 @@ export interface TelemetryRecord {
   status: string;
   provider?: string;
   provider_kind?: string;
+  project?: string;
+  session_key?: string | null;
   model: string;
   reasoning_effort: string;
   sandbox: string;
@@ -153,6 +155,9 @@ export interface ThreadListPayload {
     provider?: string;
     provider_name?: string;
     provider_kind?: string;
+    project?: string;
+    session_key?: string | null;
+    ephemeral?: boolean;
     model?: string | null;
     reasoning_effort?: string | null;
     cwd: string;
@@ -171,6 +176,7 @@ export interface ProviderItem {
   has_api_key: boolean;
   models: string[];
   headers: Record<string, string>;
+  insecure_skip_verify?: boolean;
   last_latency_ms?: number | null;
   last_check?: string | null;
   updated_at?: string | null;
@@ -209,6 +215,42 @@ export interface QuotaWindow {
   resets_at?: number | null;
 }
 
+export interface DeepSeekBalanceInfo {
+  currency: string;
+  total_balance: string;
+  granted_balance?: string;
+  topped_up_balance?: string;
+}
+
+export interface DeepSeekBalancePayload {
+  available: boolean;
+  configured?: boolean;
+  provider_id?: string;
+  provider_name?: string;
+  is_available?: boolean;
+  balances?: DeepSeekBalanceInfo[];
+  fetched_at?: number;
+  reason?: string;
+}
+
+export interface SettingDefinition {
+  key: string;
+  type: "bool" | string;
+  default: boolean;
+  group: string;
+  label_zh: string;
+  label_en: string;
+  desc_zh: string;
+  desc_en: string;
+}
+
+export interface SettingsPayload {
+  action?: string;
+  config_path: string;
+  values: Record<string, boolean>;
+  definitions: SettingDefinition[];
+}
+
 export interface QuotaPayload {
   available: boolean;
   mode: "chatgpt_official" | "api_key" | "unavailable";
@@ -219,6 +261,7 @@ export interface QuotaPayload {
   reset_credits_available?: number;
   fetched_at?: number;
   reason?: string;
+  deepseek_balance?: DeepSeekBalancePayload | null;
 }
 
 export interface HealthPayload {

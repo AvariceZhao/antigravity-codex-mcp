@@ -1288,6 +1288,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_health",
                 "codex_app_quota",
                 "codex_app_providers",
+                "codex_app_settings",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -1310,6 +1311,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_providers"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["codex_app_settings"]["_meta"]["ui"]["visibility"], ["app"])
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -1337,6 +1339,12 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "presets": {},
             "providers": [{"id": "deepseek", "api_key_masked": "sk-1****5678"}],
         }
+        client.manage_settings.return_value = {
+            "action": "get",
+            "config_path": "settings.json",
+            "values": {"show_codex_quota": True},
+            "definitions": [],
+        }
         for name, arguments, data, header in (
             ("codex_app_models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
             ("codex_app_threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
@@ -1344,6 +1352,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             ("codex_app_health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
             ("codex_app_quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
             ("codex_app_providers", {"action": "list"}, client.manage_providers.return_value, "[Codex Providers Action: list | Count: 1]"),
+            ("codex_app_settings", {"action": "get"}, client.manage_settings.return_value, "[Codex Settings Action: get]"),
         ):
             with self.subTest(name=name):
                 result = run_server.handle_message(client, {
@@ -1356,6 +1365,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
         client.manage_providers.assert_called_once_with(action="list", provider_id=None, enabled=None, provider=None)
+        client.manage_settings.assert_called_once_with(action="get", values=None)
 
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
@@ -1512,7 +1522,7 @@ class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
             ]
             seen_payloads: list[dict] = []
 
-            def fake_urlopen(req, timeout=None):
+            def fake_urlopen(req, timeout=None, context=None):
                 seen_payloads.append(json.loads(req.data.decode("utf-8")))
                 return FakeSSEResponse(turn1_sse if len(seen_payloads) == 1 else turn2_sse)
 
@@ -1548,6 +1558,214 @@ class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
                 snap = client.telemetry.get_snapshot()
             self.assertEqual(snap["stats"]["total_calls"], 2)
             self.assertEqual(snap["history"][0]["provider"], "deepseek")
+            client.shutdown()
+
+    def test_ephemeral_default_session_key_reuse_and_close_project(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_a = Path(tmp) / "alpha-app"
+            proj_b = Path(tmp) / "beta-app"
+            proj_a.mkdir()
+            proj_b.mkdir()
+
+            client = codex_client.CodexAppServerClient()
+            client._jobs_path = Path(tmp) / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.telemetry = codex_client.TelemetryStore(Path(tmp) / "telemetry.jsonl")
+
+            store = ProviderStore(Path(tmp) / "providers.json")
+            store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": "sk-test-session-key-1234",
+                    "models": ["deepseek-chat"],
+                }
+            )
+            client.providers = ProviderManager(store=store, telemetry=client.telemetry)
+
+            thread_starts: list[dict] = []
+            turn_starts: list[dict] = []
+            counter = 0
+
+            def fake_request(method: str, params: dict, timeout_sec: float = 30.0):
+                nonlocal counter
+                if method == "thread/start":
+                    counter += 1
+                    tid = f"thr-{counter}"
+                    thread_starts.append(params)
+                    return {"thread": {"id": tid}, "cwd": params["cwd"], "sandbox": {"type": params["sandbox"]}}
+                if method == "turn/start":
+                    turn_starts.append(params)
+                    tid = params["threadId"]
+                    q = client._thread_queues[tid]
+                    q.put({"method": "item/completed", "params": {"threadId": tid, "turnId": "t1", "item": {"type": "agentMessage", "phase": "final_answer", "text": f"ok-{tid}"}}})
+                    q.put({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "t1", "status": "completed"}}})
+                    return {"turn": {"id": "t1"}}
+                return {}
+
+            with (
+                mock.patch.object(client, "ensure_started"),
+                mock.patch.object(client, "_request", side_effect=fake_request),
+            ):
+                # 1. Default ephemeral=True + same session_key in proj_a reuses single thread
+                r1 = client.ask(prompt="step 1", cwd=str(proj_a), session_key="design-doc")
+                r2 = client.ask(prompt="step 2", cwd=str(proj_a), session_key="design-doc")
+                self.assertEqual(r1["thread_id"], "thr-1")
+                self.assertEqual(r2["thread_id"], "thr-1")
+                self.assertTrue(thread_starts[0]["ephemeral"])
+
+                # 2. Different session_key or different project allocates separate threads
+                r3 = client.ask(prompt="other topic", cwd=str(proj_a), session_key="bugfix")
+                r4 = client.ask(prompt="beta task", cwd=str(proj_b), session_key="design-doc")
+                self.assertEqual(r3["thread_id"], "thr-2")
+                self.assertEqual(r4["thread_id"], "thr-3")
+
+                # 3. CODEX_PERSIST_THREADS=1 flips ephemeral to False
+                with mock.patch.dict(os.environ, {"CODEX_PERSIST_THREADS": "1"}):
+                    r5 = client.ask(prompt="persist", cwd=str(proj_b), session_key="persist-one")
+                self.assertEqual(r5["thread_id"], "thr-4")
+                self.assertFalse(thread_starts[-1]["ephemeral"])
+
+            # Verify external provider thread also tracks project + session_key
+            class FakeSSEResponse:
+                status = 200
+                def __iter__(self):
+                    return iter([
+                        b'data: {"choices":[{"delta":{"content":"ds reply"}}]}\n',
+                        b"data: [DONE]\n",
+                    ])
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeSSEResponse()):
+                ds1 = client.ask(prompt="ds 1", cwd=str(proj_a), model="deepseek/deepseek-chat", session_key="review")
+                ds2 = client.ask(prompt="ds 2", cwd=str(proj_a), model="deepseek/deepseek-chat", session_key="review")
+            self.assertEqual(ds1["thread_id"], ds2["thread_id"])
+
+            # Verify manage_threads("list") includes project/session_key/ephemeral and close_project removes only proj_a
+            listed = client.manage_threads("list")
+            self.assertEqual(listed["count"], 5)
+            closed_proj = client.manage_threads("close_project", project="alpha-app")
+            self.assertEqual(closed_proj["closed_count"], 3)
+            remaining = client.manage_threads("list")
+            self.assertEqual(remaining["count"], 2)
+            self.assertTrue(all(t["project"] == "beta-app" for t in remaining["threads"]))
+
+            # Wait briefly for async telemetry flush before checking and cleanup
+            deadline = time.monotonic() + 2.0
+            snap = client.telemetry.get_snapshot()
+            while (snap["stats"]["total_calls"] < 7 or snap["active_calls"]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap = client.telemetry.get_snapshot()
+            self.assertEqual(snap["stats"]["total_calls"], 7)
+            self.assertEqual(snap["history"][0]["project"], "alpha-app")
+            self.assertEqual(snap["history"][0]["session_key"], "review")
+            client.shutdown()
+
+    def test_fetch_remote_models_parses_dedupes_and_masks_errors(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        class FakeModelsResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "object": "list",
+                    "data": [
+                        {"id": "claude-sonnet-4"},
+                        {"id": "deepseek-v4-pro"},
+                        {"id": "claude-sonnet-4"},
+                        {"id": "gpt-5.4"},
+                    ],
+                }).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProviderStore(Path(tmp) / "providers.json")
+            mgr = ProviderManager(store=store)
+            draft = {
+                "id": "haitai",
+                "name": "HAITAI",
+                "base_url": "https://ht.example.com:3000/v1",
+                "api_key": "sk-secret-relay-key-9999",
+            }
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeModelsResp()):
+                res = mgr.manage("fetch_models", provider=draft)
+            self.assertEqual(res["action"], "fetch_models")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 3)
+            self.assertEqual(res["models"], ["claude-sonnet-4", "deepseek-v4-pro", "gpt-5.4"])
+
+            # Error text must mask secret key
+            with mock.patch(
+                "codex_mcp.providers.urllib.request.urlopen",
+                side_effect=RuntimeError("Bearer sk-secret-relay-key-9999 refused"),
+            ):
+                err_res = mgr.manage("fetch_models", provider=draft)
+            self.assertFalse(err_res["ok"])
+            self.assertNotIn("sk-secret-relay-key-9999", err_res["message"])
+            self.assertIn("sk-s****9999", err_res["message"])
+
+    def test_ssl_context_deepseek_balance_and_extensible_settings(self) -> None:
+        import ssl
+        from codex_mcp.providers import ProviderManager, ProviderStore, _build_ssl_context
+        from codex_mcp.settings import SettingsStore
+
+        default_ctx = _build_ssl_context(insecure_skip_verify=False)
+        self.assertEqual(default_ctx.verify_mode, ssl.CERT_REQUIRED)
+        strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+        if strict_flag:
+            self.assertEqual(default_ctx.verify_flags & strict_flag, 0)
+
+        insecure_ctx = _build_ssl_context(insecure_skip_verify=True)
+        self.assertEqual(insecure_ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(insecure_ctx.check_hostname)
+
+        class FakeBalanceResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "is_available": True,
+                    "balance_infos": [
+                        {"currency": "CNY", "total_balance": "42.50", "granted_balance": "2.50", "topped_up_balance": "40.00"}
+                    ],
+                }).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pstore = ProviderStore(Path(tmp) / "providers.json")
+            pstore.upsert({
+                "id": "deepseek",
+                "name": "DeepSeek 官方",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-ds-balance-secret-7777",
+                "models": ["deepseek-chat"],
+            })
+            mgr = ProviderManager(store=pstore)
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeBalanceResp()):
+                bal = mgr.get_deepseek_balance()
+            self.assertTrue(bal["available"])
+            self.assertEqual(bal["balances"][0]["total_balance"], "42.50")
+
+            sstore = SettingsStore(Path(tmp) / "settings.json")
+            self.assertTrue(sstore.get_bool("fresh_quota_on_open"))
+            sstore.update({"show_deepseek_balance": False, "ephemeral_threads": False})
+            reloaded = SettingsStore(Path(tmp) / "settings.json")
+            self.assertFalse(reloaded.get_bool("show_deepseek_balance"))
+            self.assertFalse(reloaded.get_bool("ephemeral_threads"))
+            with self.assertRaises(ValueError):
+                reloaded.update({"unknown_toggle": True})
+
+            client = codex_client.CodexAppServerClient()
+            client.settings = reloaded
+            with mock.patch.dict(os.environ, {"CODEX_PERSIST_THREADS": ""}):
+                self.assertTrue(client._persist_threads())
             client.shutdown()
 
 

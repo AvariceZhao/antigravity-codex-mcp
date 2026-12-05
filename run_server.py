@@ -86,6 +86,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional reasoning effort level.",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for multi-turn follow-up."},
+                "session_key": {"type": "string", "description": "Optional logical session tag (e.g. 'design-review') to reuse one thread across related calls in the same workspace."},
                 "cwd": {"type": "string", "description": "Optional working directory for read-only inspection."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
                 "sync_wait_sec": SYNC_WAIT_SCHEMA.copy(),
@@ -123,6 +124,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
+                "session_key": {"type": "string", "description": "Optional logical session tag (e.g. 'auth-refactor') to reuse one thread across related calls in the same workspace."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 900, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
                 "sync_wait_sec": SYNC_WAIT_SCHEMA.copy(),
             },
@@ -157,6 +159,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string"},
+                "session_key": {"type": "string", "description": "Optional logical session tag to reuse one thread across related calls in the same workspace."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
             },
             "required": ["prompt"],
@@ -205,12 +208,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_manage_threads",
-        "description": "List active Codex threads, close a tracked thread, or reset the persistent app-server process.",
+        "description": "List active Codex/external threads, close a thread or all threads for a project, or reset the persistent app-server process.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "close", "reset"]},
+                "action": {"type": "string", "enum": ["list", "close", "close_project", "reset"]},
                 "thread_id": {"type": "string"},
+                "project": {"type": "string", "description": "Project name used when action is 'close_project'."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -333,11 +337,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_app_providers",
-        "description": "App-only tool: list, save, toggle, delete, or test third-party / relay OpenAI-compatible API providers with masked API keys.",
+        "description": "App-only tool: list, save, toggle, delete, test, or fetch remote models from third-party / relay OpenAI-compatible API providers with masked API keys.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "save", "delete", "toggle", "test"]},
+                "action": {"type": "string", "enum": ["list", "save", "delete", "toggle", "test", "fetch_models"]},
                 "provider_id": {"type": "string"},
                 "enabled": {"type": "boolean"},
                 "provider": {"type": "object"},
@@ -349,6 +353,25 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": False,
             "destructiveHint": False,
             "openWorldHint": True,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_settings",
+        "description": "App-only tool: read or update extensible local CodexMCP feature toggle settings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "update"]},
+                "values": {"type": "object"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "openWorldHint": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -414,7 +437,12 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         s = (data.get("secondary") or {}).get("remaining_percent")
         header = f"[Codex Quota | 5h Remaining: {p}% | Weekly Remaining: {s}%]"
     elif tool_name == "codex_app_providers":
-        header = f"[Codex Providers Action: {data.get('action')} | Count: {len(data.get('providers') or [])}]"
+        if data.get("action") == "fetch_models":
+            header = f"[Codex Providers Action: fetch_models | Models: {data.get('count', len(data.get('models') or []))}]"
+        else:
+            header = f"[Codex Providers Action: {data.get('action')} | Count: {len(data.get('providers') or [])}]"
+    elif tool_name == "codex_app_settings":
+        header = f"[Codex Settings Action: {data.get('action')}]"
     else:
         model = data.get("model") or "unknown"
         effort = data.get("reasoning_effort") or "unknown"
@@ -485,6 +513,7 @@ def _call_tool(
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
+            session_key=args.get("session_key"),
             cwd=args.get("cwd"),
             timeout_sec=_optional_timeout(args, 3600),
             sync_wait_sec=sync_wait_sec,
@@ -499,6 +528,7 @@ def _call_tool(
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
+            session_key=args.get("session_key"),
             timeout_sec=_optional_timeout(args, 3600),
             sync_wait_sec=sync_wait_sec,
             deadline=deadline,
@@ -512,6 +542,7 @@ def _call_tool(
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
+            session_key=args.get("session_key"),
             timeout_sec=_optional_timeout(args, 7200),
         )
     if name == "codex_task_status":
@@ -522,10 +553,13 @@ def _call_tool(
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
     if name in {"codex_manage_threads", "codex_app_threads"}:
-        return client.manage_threads(
-            action=_require_str(args, "action"),
-            thread_id=args.get("thread_id"),
-        )
+        kwargs: dict[str, Any] = {
+            "action": _require_str(args, "action"),
+            "thread_id": args.get("thread_id"),
+        }
+        if "project" in args:
+            kwargs["project"] = args.get("project")
+        return client.manage_threads(**kwargs)
     if name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
         raw_limit = args.get("limit")
         if raw_limit is None:
@@ -547,6 +581,11 @@ def _call_tool(
             provider_id=args.get("provider_id"),
             enabled=args.get("enabled"),
             provider=args.get("provider"),
+        )
+    if name == "codex_app_settings":
+        return client.manage_settings(
+            action=_require_str(args, "action"),
+            values=args.get("values"),
         )
     raise LookupError(f"Unknown tool: {name}")
 

@@ -61,6 +61,8 @@ class TelemetryStore:
         job_id: str | None = None,
         provider: str = "codex",
         provider_kind: str = "official",
+        project: str = "",
+        session_key: str | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -73,6 +75,8 @@ class TelemetryStore:
             "started_mono": time.monotonic(),
             "provider": provider or "codex",
             "provider_kind": provider_kind or "official",
+            "project": project or "",
+            "session_key": session_key or None,
             "model": model,
             "reasoning_effort": reasoning_effort,
             "sandbox": sandbox,
@@ -129,6 +133,8 @@ class TelemetryStore:
         error: str | None = None,
         provider: str | None = None,
         provider_kind: str | None = None,
+        project: str | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -142,6 +148,8 @@ class TelemetryStore:
                 "status": status,
                 "provider": provider or active.get("provider") or "codex",
                 "provider_kind": provider_kind or active.get("provider_kind") or "official",
+                "project": project if project is not None else (active.get("project") or ""),
+                "session_key": session_key if session_key is not None else active.get("session_key"),
                 "model": model or active.get("model") or "unknown",
                 "reasoning_effort": reasoning_effort or active.get("reasoning_effort") or "unknown",
                 "sandbox": sandbox or active.get("sandbox") or "unknown",

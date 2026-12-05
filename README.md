@@ -74,7 +74,7 @@
 
 - **零外部依赖标准库客户端（`codex_mcp/providers.py`）**：原生支持 `/v1/chat/completions` SSE 流式响应、DeepSeek `reasoning_content` 深度思考链解析、`usage` Token 统计、活动超时续期及多轮 `ext-*` 会话上下文。
 - **密钥隔离与本地脱敏**：配置独立保存于本机 `~/.gemini/config/codex-mcp-providers.json`（支持直接填入或更安全的 `env:DEEPSEEK_API_KEY` 环境变量引用），全部通过 `app`-only 工具 `codex_app_providers` 在 Monitor UI 中管理，**主对话大模型永远无法读取明文 API Key**。
-- **自助路由调用**：在模型源中启用的模型会自动以 `<provider_id>/<model_id>` 命名空间合并到 `codex_list_models`（如 `deepseek/deepseek-reasoner`、`deepseek/deepseek-chat`），`codex_ask` 可自主选择并调用，并统一纳入概览分布、调用历史与 7 态粒子球监控。
+- **全链路统一监控与会话分类管理**：所有第三方/中转调用与官方 Codex 一样进入 `TelemetryStore`，支持 7 态粒子球联动；「调用历史」支持**按项目筛选**与**按会话（`thread_id`）分组折叠**；MCP 默认以临时会话（`ephemeral: true`）运行并支持 `session_key` 自动复用线程，不再向 Codex 客户端「最近」列表刷屏。
 
 ![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 
@@ -151,6 +151,7 @@ git clone https://github.com/poliucode/antigravity-codex-mcp.git
         "codex_app_health": { "approval_mode": "approve" },
         "codex_app_quota": { "approval_mode": "approve" },
         "codex_app_providers": { "approval_mode": "approve" },
+        "codex_app_settings": { "approval_mode": "approve" },
         "codex_app_models": { "approval_mode": "approve" },
         "codex_app_threads": { "approval_mode": "approve" }
       }
@@ -184,14 +185,15 @@ python run_server.py --doctor
 | `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id` |
 | `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
-| `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
+| `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`（按项目分组）、关闭单个线程或整项目线程（`close_project`），或重置 `app-server` |
 | `codex_open_monitor` | Dashboard | Model + 左侧全局 | 打开完整全局 **Codex Monitor**（5h/周官方额度、KPI、7 天趋势、历史、线程管控） |
 | `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 4 态变形粒子球） |
 | `codex_get_telemetry` | 数据拉取 | App-only | 供面板轮询实时在途调用、7 天趋势、统计与历史（零主模型 Token） |
 | `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |
 | `codex_app_health` | 健康诊断 | App-only | 供面板展示官方协议直连状态、认证模式、二进制路径与 UI 产物健康度 |
 | `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
-| `codex_app_providers` | 模型源管控 | App-only | 供「模型源」面板增删改查、启用开关与连通性测试（API Key 自动脱敏且对主模型不可见） |
+| `codex_app_providers` | 模型源管控 | App-only | 供「模型源」面板增删改查、启用开关、连通性测试及拉取中转可用模型列表（API Key 自动脱敏且对主模型不可见） |
+| `codex_app_settings` | 功能开关 | App-only | 供「系统与线程」面板读写通用可扩展开关配置（如额度显示开关、DeepSeek 余额显示、首屏实时刷新、默认临时会话等） |
 | `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
 | `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
 
@@ -205,8 +207,10 @@ python run_server.py --doctor
 | :--- | :--- | :--- |
 | `CODEX_BIN` | 自动探测 | 显式指定官方 `codex.exe`（或 `codex`）可执行文件路径 |
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
+| `CODEX_PERSIST_THREADS` | 未开启 | 默认采用 `ephemeral: true` 临时会话避免污染 Codex 客户端历史；设为 `1` 可切回持久化线程 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
 | `CODEX_PROVIDERS_FILE` | `~/.gemini/config/codex-mcp-providers.json` | 自定义第三方模型源配置文件路径 |
+| `CODEX_SETTINGS_FILE` | `~/.gemini/config/codex-mcp-settings.json` | 自定义通用功能开关配置文件路径 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
 | `CODEX_MCP_SYNC_WAIT_SEC` | `120` | 未传 `sync_wait_sec` 时的同步等待秒数，范围 0–150 |
 
