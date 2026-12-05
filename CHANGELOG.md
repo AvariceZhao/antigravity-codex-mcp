@@ -2,6 +2,19 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [3.1.0] - 2026-12-05
+
+### Added
+- **Session Hygiene & Classification (`codex_mcp/client.py`, `ui/src/dashboard.ts`)**: MCP `thread/start` now defaults to `ephemeral: true` (`CODEX_PERSIST_THREADS=1` opt-out) to avoid cluttering Codex Desktop's sidebar. Added `session_key` auto-reuse across related workspace calls, `close_project` in `codex_manage_threads`, project filter + `By Thread` grouped timeline view, and project-grouped thread controls in Codex Monitor.
+- **Custom Relay Remote `/models` Picker (`codex_mcp/providers.py`, `ui/src/dashboard.ts`)**: Added `fetch_models` action in `codex_app_providers` with live remote `/models` fetching, multi-select modal picker, and secret masking on errors.
+- **Enterprise Relay TLS Compatibility (`codex_mcp/providers.py`)**: Added `_build_ssl_context()` clearing Python 3.13's strict `VERIFY_X509_STRICT` flag by default (preserving `CERT_REQUIRED`, CA chain, expiry, and hostname verification) while supporting optional per-provider `insecure_skip_verify` for self-signed enterprise relays.
+- **Extensible Settings Center (`codex_mcp/settings.py`, `codex_app_settings`)**: Added declarative feature toggles stored in `~/.gemini/config/codex-mcp-settings.json` (`CODEX_SETTINGS_FILE` override), covering `show_codex_quota`, `show_deepseek_balance`, `fresh_quota_on_open`, and `ephemeral_threads`.
+- **Live Quota on Open & DeepSeek Official Balance**: Added `fresh_quota_on_open` gating so Codex Monitor waits for live quota refresh instead of rendering stale cache, plus DeepSeek `GET /user/balance` card alongside Codex official 5h/weekly quota.
+- **Automated GitHub Release CI & Test Teardown Stability (`.github/workflows/release.yml`, `codex_mcp/client.py`, `tests/test_task_safety.py`)**: Added tag-triggered (`v*`) Release workflow that runs tests/UI build and publishes changelog notes via `gh release`; joined tracked background worker threads in `shutdown()` to eliminate Windows `WinError 32` and Python 3.11 CI test races.
+
+### Improved
+- **Right Sidebar Wrapping & Execution Context (`ui/src/sidebar.ts`)**: Replaced cramped grid truncation with clean multi-line wrapping and richer execution context (`provider`, `model/effort`, `project`, `#session_key`, `summary`, tokens).
+
 ## [3.0.0] - 2026-12-05
 
 ### Added
@@ -9,8 +22,6 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 - **Strict Secret Isolation (`codex_app_providers`)**: Stored provider configs locally in `~/.gemini/config/codex-mcp-providers.json` (`CODEX_PROVIDERS_FILE` override) with support for `env:VAR_NAME` references and masked key output (`sk-****xxxx`)—raw keys are never exposed to the main LLM.
 - **Autonomous Namespaced Routing & Multi-Turn Threads**: `codex_list_models` merges enabled provider models under `<provider_id>/<model_id>` (e.g., `deepseek/deepseek-reasoner`); `codex_ask` routes automatically by prefix or `ext-*` `thread_id`, parses DeepSeek `reasoning_content`, tracks `usage` tokens, and integrates with `codex_manage_threads`.
 - **Codex Monitor Providers Tab & Source Badges (`ui/src/dashboard.ts`)**: Added the new「模型源 / Providers」tab with protected Official Codex card, DeepSeek/relay cards, enable toggles, live connectivity testing, Add/Edit modal with tag editor, and provider badges/filters in Overview, Timeline, and System tabs.
-- **Session Hygiene & Classification (Ephemeral Threads, `session_key`, Project/Thread Grouping)**: MCP `thread/start` now defaults to `ephemeral: true` (`CODEX_PERSIST_THREADS=1` opt-out) to keep Codex Desktop's sidebar clean. Added `session_key` auto-reuse across related workspace calls, `close_project` in `codex_manage_threads`, project filter + `By Thread` grouped timeline view, and project-grouped thread controls in Codex Monitor.
-- **Right Sidebar Wrapping, Relay Model Fetcher, Enterprise SSL Fix & Feature Toggles**: Fixed narrow sidebar grid overflow with 3-line wrapping and richer execution context (`provider`, `model/effort`, `project`, `#session_key`, `summary`, tokens); added remote `/models` picker + Python 3.13 `VERIFY_X509_STRICT` compatibility (`insecure_skip_verify` fallback for self-signed relays); added extensible `codex_app_settings` toggles, live quota refresh on open (`fresh_quota_on_open`), and DeepSeek `/user/balance` display alongside Codex quota.
 
 ## [2.2.0] - 2026-12-02
 

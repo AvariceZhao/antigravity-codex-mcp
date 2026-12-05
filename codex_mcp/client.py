@@ -128,6 +128,7 @@ class CodexAppServerClient:
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
+        self._worker_threads: set[threading.Thread] = set()
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
         self.telemetry = TelemetryStore()
@@ -398,6 +399,10 @@ class CodexAppServerClient:
                         pass
 
     def shutdown(self) -> None:
+        with self._state_lock:
+            workers = [t for t in self._worker_threads if t is not threading.current_thread()]
+        for worker in workers:
+            worker.join(timeout=2.0)
         with self._lifecycle_lock:
             self._terminate_proc_locked()
             with self._state_lock:
@@ -1073,51 +1078,60 @@ class CodexAppServerClient:
                 return job["status"] in {"cancelling", "cancelled"}
 
         def worker() -> None:
+            payload: dict[str, Any] | None = None
             try:
-                with self._workspace_lock(cwd, mode == "task" and sandbox == "workspace-write"), self._thread_turn_lock(thread_id):
-                    if is_cancelled():
-                        raise _JobCancelledError
-                    if mode == "task":
-                        before_map = get_git_status_map(cwd)
+                try:
+                    with self._workspace_lock(cwd, mode == "task" and sandbox == "workspace-write"), self._thread_turn_lock(thread_id):
                         if is_cancelled():
                             raise _JobCancelledError
-                    if external_route is not None:
-                        ext_provider, ext_model = external_route
-                        result = self.providers.execute_ask(
-                            provider=ext_provider, model_id=ext_model, prompt=prompt,
-                            thread_id=thread_id, cwd=cwd, project=project, session_key=normalized_session_key,
-                            timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
-                            cancel_check=is_cancelled,
-                        )
-                    else:
-                        result = self._execute_turn(
-                            prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
-                            thread_id=thread_id, session_key=normalized_session_key, timeout_sec=timeout_sec,
-                            progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
-                        )
-                    if scope_key and isinstance(result.get("thread_id"), str):
+                        if mode == "task":
+                            before_map = get_git_status_map(cwd)
+                            if is_cancelled():
+                                raise _JobCancelledError
+                        if external_route is not None:
+                            ext_provider, ext_model = external_route
+                            result = self.providers.execute_ask(
+                                provider=ext_provider, model_id=ext_model, prompt=prompt,
+                                thread_id=thread_id, cwd=cwd, project=project, session_key=normalized_session_key,
+                                timeout_sec=timeout_sec, progress_cb=on_progress, milestone_cb=on_milestone,
+                                cancel_check=is_cancelled,
+                            )
+                        else:
+                            result = self._execute_turn(
+                                prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
+                                thread_id=thread_id, session_key=normalized_session_key, timeout_sec=timeout_sec,
+                                progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
+                            )
+                        if scope_key and isinstance(result.get("thread_id"), str):
+                            with self._state_lock:
+                                self._session_threads[scope_key] = result["thread_id"]
+                        if normalized_session_key:
+                            result.setdefault("session_key", normalized_session_key)
+                        if mode == "task":
+                            result.update(compute_git_delta(cwd, before_map))
                         with self._state_lock:
-                            self._session_threads[scope_key] = result["thread_id"]
-                    if normalized_session_key:
-                        result.setdefault("session_key", normalized_session_key)
-                    if mode == "task":
-                        result.update(compute_git_delta(cwd, before_map))
+                            payload = self._finish_job_locked(job, "completed", result=result)
+                except (_JobCancelledError, InterruptedError) as exc:
                     with self._state_lock:
-                        payload = self._finish_job_locked(job, "completed", result=result)
-            except (_JobCancelledError, InterruptedError) as exc:
-                with self._state_lock:
-                    payload = self._finish_job_locked(job, "cancelled", exception=exc)
-            except Exception as exc:
-                with self._state_lock:
-                    payload = self._finish_job_locked(job, "failed", exception=exc)
+                        payload = self._finish_job_locked(job, "cancelled", exception=exc)
+                except Exception as exc:
+                    with self._state_lock:
+                        payload = self._finish_job_locked(job, "failed", exception=exc)
+                finally:
+                    self._job_slots.release()
+                self._flush_telemetry_finish(payload)
             finally:
-                self._job_slots.release()
-            self._flush_telemetry_finish(payload)
+                with self._state_lock:
+                    self._worker_threads.discard(threading.current_thread())
 
+        worker_thread = threading.Thread(target=worker, daemon=True)
+        with self._state_lock:
+            self._worker_threads.add(worker_thread)
         try:
-            threading.Thread(target=worker, daemon=True).start()
+            worker_thread.start()
         except Exception as exc:
             with self._state_lock:
+                self._worker_threads.discard(worker_thread)
                 payload = self._finish_job_locked(job, "failed", exception=exc)
             self._job_slots.release()
             self._flush_telemetry_finish(payload)
