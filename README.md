@@ -78,6 +78,18 @@
 
 ![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 
+### 6. Antigravity 实景使用效果（Real-World Usage）
+
+在 Google Antigravity Orchestrator 真实编排多阶段开发任务时，右侧 `Codex Status` 边栏与主监控视图 `Codex Monitor` 的联动实拍：
+
+- **Antigravity + 右侧 `Codex Status` 实时编排分屏**：主对话保持干净进度编排，右侧边栏紧凑展示 7 态粒子球、引擎/模型标签、会话标签（`#session_key`）与步骤时间线：
+
+![Real Usage Sidebar](./docs/images/real-usage-sidebar.jpg)
+
+- **`Codex Monitor` 全局监控实时运行态**：实时刷新任务进度、步骤明细、OpenAI 官方 5 小时/周额度与 7 天消耗趋势：
+
+![Real Usage Monitor](./docs/images/real-usage-monitor.jpg)
+
 **核心功能说明**：
 - **7 态形态变换粒子球（36px 侧栏 / 40px 大盘）**：联动 Codex 事件流自动平滑变形——`idle`（慢旋星轨呼吸环）⇄ `connecting`（声呐脉冲）⇄ `thinking`（3D 神经星网+突触闪光）⇄ `coding`（双轨粒子流）⇄ `executing`（高频动能核心）⇄ `completed`（弹性舒张收敛为虚线点环+描边 `✓`）⇄ `failed`（阻尼微震红环+`×`），后台不可见时自动休眠 0% CPU。
 - **线性图标体系与克制微动效**：统一 `1.5px` 线性 SVG 图标、刷新 360° 旋动、复制弹性变绿 `✓`、玻璃流光进度条、卡片微浮与 DOM 签名脏检查（零闪烁）。

@@ -67,6 +67,18 @@ Run **DeepSeek Official** (`https://api.deepseek.com`, `deepseek-reasoner` & `de
 
 ![Codex Monitor Providers](./docs/images/dashboard-providers.png)
 
+### Real-World Usage in Google Antigravity
+
+Live split-pane view during an active multi-phase Antigravity Orchestrator workflow:
+
+- **Antigravity Orchestrator + `Codex Status` Right Sidebar**: Keeps the main chat clean while the right pane tracks the 7-state particle orb, provider/model badges, `#session_key` tag, and step checklist:
+
+![Real Usage Sidebar](./docs/images/real-usage-sidebar.jpg)
+
+- **`Codex Monitor` Live Overview**: Shows active task streaming, live step timeline, official 5h/weekly quota gauges, and 7-day usage metrics:
+
+![Real Usage Monitor](./docs/images/real-usage-monitor.jpg)
+
 ---
 
 ## Quick Start

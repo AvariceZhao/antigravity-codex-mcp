@@ -2,6 +2,14 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [3.1.1] - 2026-12-05
+
+### Fixed
+- **Overview Hero Card Horizontal Overflow (`ui/src/dashboard.ts`)**: Constrained CSS grid tracks with `minmax(0, 1fr)` on `.dash`, `.dashboard-tab`, `.section`, `.orb-hero`, `.orb-head-info`, and `.orb-step-list`, converted `.orb-sub` (2-line wrap) and `.orb-step-label` (3-line wrap) to wrap long prompts/steps cleanly, and locked `.orb-step-ts` (`flex: none; white-space: nowrap`) so card bounds stay intact on long payloads.
+
+### Docs
+- **Real-World Usage Screenshots (`docs/images/real-usage-sidebar.jpg`, `docs/images/real-usage-monitor.jpg`)**: Added live Antigravity Orchestrator split-pane (`Codex Status`) and `Codex Monitor` screenshots to `README.md` and `README.en.md`.
+
 ## [3.1.0] - 2026-12-05
 
 ### Added

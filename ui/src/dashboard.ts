@@ -47,7 +47,7 @@ const DASHBOARD_CSS = `
 ${FROSTED_BASE_CSS}
 body { padding: clamp(10px, 2vw, 20px); }
 .dash-wrap { container-type: inline-size; max-width: 1080px; margin: 0 auto; }
-.dash { display: grid; gap: 12px; }
+.dash { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .dash h1, .dash h2, .dash h3, .dash p { margin: 0; }
 .topbar-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 15px; }
 .brand h1 { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
@@ -70,10 +70,10 @@ body { padding: clamp(10px, 2vw, 20px); }
   content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
   border-radius: 2px; background: var(--fg-accent);
 }
-.dashboard-tab { display: grid; gap: 12px; min-width: 0; }
+.dashboard-tab { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
 .dashboard-tab[hidden] { display: none !important; }
 #live-overview:empty { display: none; }
-.section { display: grid; gap: 11px; padding: 14px 15px; }
+.section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; padding: 14px 15px; min-width: 0; overflow: hidden; }
 .section-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .section-title { display: inline-flex; align-items: center; gap: 7px; }
 .section-title .icon-md, .section-title .icon-sm { color: var(--fg-accent); opacity: 0.9; }
@@ -105,11 +105,12 @@ body { padding: clamp(10px, 2vw, 20px); }
 .call p, .hist-body p, .local-model p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .call-meta { font-size: 11.5px; color: var(--fg-muted); }
 
-.orb-hero { display: grid; gap: 11px; padding: 14px 15px; }
-.orb-hero-top { display: flex; align-items: center; gap: 12px; }
+.orb-hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; padding: 14px 15px; min-width: 0; overflow: hidden; }
+#orb-progress, #orb-steps { min-width: 0; overflow: hidden; }
+.orb-hero-top { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .orb-canvas-wrap { width: 42px; height: 42px; flex: none; display: grid; place-items: center; }
-.orb-head-info { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.orb-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.orb-head-info { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.orb-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .orb-title-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .orb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
 .phase-chip {
@@ -117,7 +118,11 @@ body { padding: clamp(10px, 2vw, 20px); }
   font-size: 11px; font-weight: 600;
 }
 .orb-pct { font-size: 12px; color: var(--fg-muted); flex: none; }
-.orb-sub { font-size: 11.5px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orb-sub {
+  font-size: 11.5px; line-height: 1.45; color: var(--fg-muted);
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
 
 .dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
 .dot-pill {
@@ -128,19 +133,24 @@ body { padding: clamp(10px, 2vw, 20px); }
 .dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
 .dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
 
-.orb-step-list { display: grid; gap: 3px; }
+.orb-step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
 .orb-step-item {
-  display: flex; align-items: center; gap: 8px;
-  padding: 5px 8px; border-radius: 8px;
-  font-size: 12px; color: var(--fg-muted);
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 8px; border-radius: 8px;
+  font-size: 12px; line-height: 1.45; color: var(--fg-muted);
+  min-width: 0; max-width: 100%; overflow: hidden;
 }
 .orb-step-item.is-active { background: var(--fg-surface-2); color: var(--fg-text); font-weight: 550; }
-.orb-step-icon { width: 15px; height: 15px; flex: none; display: grid; place-items: center; }
+.orb-step-icon { width: 15px; height: 15px; flex: none; display: grid; place-items: center; margin-top: 2px; }
 .orb-step-icon.is-pulse { animation: fg-step-pulse 1.5s ease-in-out infinite; }
 @keyframes fg-step-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
-.orb-step-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orb-step-label {
+  flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.orb-step-ts { flex: none; white-space: nowrap; font-size: 10.5px; margin-top: 1px; }
 .orb-hero-foot {
-  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
   padding-top: 8px; border-top: 1px solid var(--fg-border);
   font-size: 11.5px; color: var(--fg-subtle);
 }
@@ -1021,7 +1031,11 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
     const pct = Math.min(92, 16 + stepCount * 14);
     if (pctEl) pctEl.textContent = `${primary.model || "codex"} · ${pct}%`;
-    if (subEl) subEl.textContent = primary.prompt_preview || primary.progress_note || shortCwd(primary.cwd);
+    if (subEl) {
+      const subText = primary.prompt_preview || primary.progress_note || shortCwd(primary.cwd);
+      subEl.textContent = subText;
+      subEl.title = subText;
+    }
 
     if (progEl) {
       const tickCount = 14;
@@ -1044,7 +1058,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
               return `<div class="orb-step-item ${active ? "is-active" : ""}">
                 <span class="orb-step-icon ${active ? "is-pulse" : ""}" style="color:${active ? tone : "var(--fg-ok)"};">${active ? stepKindIcon(step.kind) : ICONS.check}</span>
                 <span class="orb-step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
-                <span class="mono subtle" style="font-size:10.5px;">${escapeHtml(formatClockTime(step.ts))}</span>
+                <span class="mono subtle orb-step-ts">${escapeHtml(formatClockTime(step.ts))}</span>
               </div>`;
             })
             .join("")}</div>`
@@ -1053,7 +1067,11 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   } else {
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
     if (pctEl) pctEl.textContent = stats.total_calls ? `${successRate}%` : "";
-    if (subEl) subEl.textContent = lastHistory?.prompt_preview || t("orbIdleSub");
+    if (subEl) {
+      const subText = lastHistory?.prompt_preview || t("orbIdleSub");
+      subEl.textContent = subText;
+      subEl.title = subText;
+    }
     if (progEl) {
       const tickCount = 14;
       progEl.innerHTML = `<div class="dot-progress">
